@@ -243,6 +243,11 @@ typedef struct {
     float weather_timer;   /* Seconds until picking a new weather regime */
     float soil_pulse_timer;/* Countdown to next localized substrate nutrient/gas release */
 
+    /* Host computing-environment couplings (from SysEnv) */
+    float env_heat;        /* [0, 1] smoothed CPU thermal warmth (drives Q10 & convection) */
+    float env_agitation;   /* [0, 1] smoothed CPU load (drives surface ripples & O2 exchange) */
+    bool  env_on_ac;       /* True on AC mains, false on battery */
+
     /* Dynamic tank geometry */
     int width;
     int height;
@@ -290,6 +295,7 @@ void sim_destroy(Sim *s);
  * "worms", "snails", "shrimp", "micro", "hydra", or "all"). Returns count added. */
 int sim_restock(Sim *s, const char *guild);
 
+void sim_set_sysenv(Sim *s, float heat, float agitation, bool on_ac);
 void sim_step(Sim *s, float dt, float ambient_light, float season_temp);
 void sim_step_coarse(Sim *s, float dt, float ambient_light, float season_temp, float max_substep);
 float sim_substrate_y_at(const Sim *s, float x);

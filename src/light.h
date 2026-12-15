@@ -29,6 +29,7 @@ typedef struct {
     float solar_blend;      /* [0.0, 1.0] 0=pure screen brightness, 1=full solar+screen coupling */
 
     bool use_wall_clock;    /* True when tracking real system time at 1x */
+    bool on_ac;             /* True on AC mains, false on battery (dims ambient desk-lamp glow) */
     double virtual_seconds; /* Simulated clock in seconds since Jan 1 00:00 (mod 365d) */
 
     LightState state;
@@ -37,6 +38,7 @@ typedef struct {
 void light_init(LightController *lc, float latitude_deg, float solar_blend);
 void light_set_clock(LightController *lc, int day_of_year, float hour_of_day);
 void light_use_wall_clock(LightController *lc);
+void light_set_ac_power(LightController *lc, bool on_ac);
 void light_shift_hours(LightController *lc, float delta_hours);
 void light_shift_days(LightController *lc, float delta_days);
 

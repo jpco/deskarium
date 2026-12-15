@@ -3,6 +3,7 @@
 
 #include "sim.h"
 #include "brightness.h"
+#include "sysenv.h"
 #include "light.h"
 
 #include <stdbool.h>
@@ -19,6 +20,8 @@ typedef struct {
     uint8_t bg_r, bg_g, bg_b;
     bool has_water_color;
     uint8_t water_r, water_g, water_b;
+
+    const SysEnv *sysenv;
 } RenderOptions;
 
 /* Renders the tank into an XRGB8888 (0xFFRRGGBB) pixel buffer of size s->width * s->height. */

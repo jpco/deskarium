@@ -3,6 +3,7 @@
 
 #include "sim.h"
 #include "brightness.h"
+#include "sysenv.h"
 #include "light.h"
 #include "state.h"
 #include "render.h"
@@ -43,9 +44,16 @@ typedef struct {
     uint8_t bg_r, bg_g, bg_b;
     bool has_water_color;
     uint8_t water_r, water_g, water_b;
+
+    bool no_sys_sensors;
+    bool has_sim_temp;
+    float sim_temp_c;
+    bool has_sim_load;
+    float sim_load;
+    bool sim_battery;
 } AppConfig;
 
-int run_sdl_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, const AppConfig *cfg);
-int run_wayland_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, const AppConfig *cfg);
+int run_sdl_backend(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightController *lc, const AppConfig *cfg);
+int run_wayland_backend(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightController *lc, const AppConfig *cfg);
 
 #endif /* DESKARIUM_BACKENDS_H */

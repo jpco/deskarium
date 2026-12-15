@@ -41,6 +41,10 @@ static void print_usage(const char *prog) {
         "      --hour H             Start virtual clock at hour of day [0..24)\n"
         "      --bg [#]RRGGBB       Backdrop/air hex color (auto-derives water depth unless --water is set)\n"
         "      --water [#]RRGGBB    Override daytime upper-water tint hex color (derives deep water)\n"
+        "      --no-sys-sensors     Disable live CPU thermal, CPU load, and AC/battery sensor coupling\n"
+        "      --sim-temp C         Simulate host CPU temperature in Celsius (e.g. 35..85)\n"
+        "      --sim-load VAL       Simulate host CPU load [0.0..1.0] (drives surface agitation)\n"
+        "      --sim-battery        Simulate unplugged battery state (dims desk-lamp glow, 8 FPS wallpaper)\n"
         "      --hud                Show ecology stats overlay\n"
         "      --seed N             RNG seed (default: current time)\n"
         "      --persist            Enable state persistence (default: ON for --wallpaper, OFF windowed)\n"
@@ -65,7 +69,7 @@ static void print_usage(const char *prog) {
         prog);
 }
 
-static int run_headless(Sim *sim, BrightnessSensor *bs, LightController *lc, const AppConfig *cfg) {
+static int run_headless(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightController *lc, const AppConfig *cfg) {
     double total = cfg->headless_seconds;
     double elapsed = 0.0;
     double report_interval = (total >= 3600.0) ? (total / 12.0) : (total / 6.0);
@@ -94,6 +98,9 @@ static int run_headless(Sim *sim, BrightnessSensor *bs, LightController *lc, con
         }
         if (elapsed >= total) break;
         float dt = (float)fmin(1.0, total - elapsed);
+        sysenv_update(se, (double)dt);
+        light_set_ac_power(lc, se->on_ac);
+        sim_set_sysenv(sim, se->smoothed_heat, se->smoothed_load, se->on_ac);
         light_update(lc, bs, (double)dt, 0.0f, sim->weather_cloud);
         sim_step(sim, dt, lc->state.ambient_light, lc->state.season_temp);
         elapsed += dt;
@@ -111,7 +118,8 @@ static int run_headless(Sim *sim, BrightnessSensor *bs, LightController *lc, con
                 .has_bg_color = cfg->has_bg_color,
                 .bg_r = cfg->bg_r, .bg_g = cfg->bg_g, .bg_b = cfg->bg_b,
                 .has_water_color = cfg->has_water_color,
-                .water_r = cfg->water_r, .water_g = cfg->water_g, .water_b = cfg->water_b
+                .water_r = cfg->water_r, .water_g = cfg->water_g, .water_b = cfg->water_b,
+                .sysenv = se
             };
             render_tank(fb, sim, bs, &lc->state, &opt);
             if (render_save_ppm(cfg->snapshot_path, fb, sim->width, sim->height, 3)) {
@@ -182,6 +190,16 @@ int main(int argc, char **argv) {
                 return 1;
             }
             cfg.has_water_color = true;
+        } else if (strcmp(argv[i], "--no-sys-sensors") == 0) {
+            cfg.no_sys_sensors = true;
+        } else if (strcmp(argv[i], "--sim-temp") == 0 && i + 1 < argc) {
+            cfg.has_sim_temp = true;
+            cfg.sim_temp_c = (float)atof(argv[++i]);
+        } else if (strcmp(argv[i], "--sim-load") == 0 && i + 1 < argc) {
+            cfg.has_sim_load = true;
+            cfg.sim_load = (float)atof(argv[++i]);
+        } else if (strcmp(argv[i], "--sim-battery") == 0) {
+            cfg.sim_battery = true;
         } else if (strcmp(argv[i], "--hud") == 0) {
             cfg.show_hud = true;
         } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
@@ -239,8 +257,26 @@ int main(int argc, char **argv) {
         brightness_update(&bs, 10.0);
     }
 
+    bool headless_mode = (cfg.headless_seconds > 0.0 || cfg.snapshot_path != NULL);
+    SysEnv se;
+    sysenv_init(&se, !cfg.no_sys_sensors && !headless_mode);
+    if (cfg.has_sim_temp) {
+        se.override_heat = true;
+        se.override_heat_val = (cfg.sim_temp_c - 35.0f) / 50.0f;
+    }
+    if (cfg.has_sim_load) {
+        se.override_load = true;
+        se.override_load_val = cfg.sim_load;
+    }
+    if (cfg.sim_battery) {
+        se.override_ac = true;
+        se.override_ac_val = false;
+    }
+    sysenv_update(&se, 0.0);
+
     LightController lc;
     light_init(&lc, cfg.latitude_deg, cfg.solar_blend);
+    light_set_ac_power(&lc, se.on_ac);
     if (cfg.has_start_clock) {
         int day = (cfg.start_day > 0) ? cfg.start_day : lc.state.day_of_year;
         float hr = (cfg.start_hour >= 0.0f) ? cfg.start_hour : lc.state.hour_of_day;
@@ -291,17 +327,18 @@ int main(int argc, char **argv) {
         fprintf(stderr, "deskarium: restocked %d organism(s) for guild '%s'\n",
                 added, cfg.restock_guild);
     }
+    sim_set_sysenv(sim, se.smoothed_heat, se.smoothed_load, se.on_ac);
     light_update(&lc, &bs, 0.0, 0.0f, sim->weather_cloud);
     /* Warm up 1 tick so stats & local light grid are populated */
     sim_step(sim, 0.05f, lc.state.ambient_light, lc.state.season_temp);
 
     int rc = 0;
-    if (cfg.headless_seconds > 0.0 || cfg.snapshot_path) {
-        rc = run_headless(sim, &bs, &lc, &cfg);
+    if (headless_mode) {
+        rc = run_headless(sim, &bs, &se, &lc, &cfg);
     } else if (cfg.wallpaper_mode) {
-        rc = run_wayland_backend(sim, &bs, &lc, &cfg);
+        rc = run_wayland_backend(sim, &bs, &se, &lc, &cfg);
     } else {
-        rc = run_sdl_backend(sim, &bs, &lc, &cfg);
+        rc = run_sdl_backend(sim, &bs, &se, &lc, &cfg);
     }
 
     if (cfg.persist && cfg.state_path[0] != '\0') {

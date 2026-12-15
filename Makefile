@@ -27,6 +27,7 @@ PROTO_SRCS := \
 SRCS := \
 	src/main.c \
 	src/brightness.c \
+	src/sysenv.c \
 	src/light.c \
 	src/sim.c \
 	src/state.c \

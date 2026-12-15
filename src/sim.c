@@ -409,6 +409,9 @@ void sim_init_sized(Sim *s, int width, int height, uint64_t seed) {
     s->rng_state = seed ? seed : 0x5eedcafe12345678ULL;
     s->ambient_light = 0.65f;
     s->season_temp = 0.5f;
+    s->env_heat = 0.0f;
+    s->env_agitation = 0.0f;
+    s->env_on_ac = true;
     s->weather_cloud = rng_range(s, 0.05f, 0.30f);
     s->weather_target = rng_range(s, 0.0f, 0.45f);
     s->weather_timer = rng_range(s, 900.0f, 2400.0f);
@@ -872,7 +875,7 @@ static void step_environment(Sim *s, float dt) {
     s->weather_cloud = clampf(s->weather_cloud, 0.0f, 0.75f);
 
     /* Occasional deep Walstad soil pocket upwelling + rising anaerobic gas bubble */
-    s->soil_pulse_timer -= dt;
+    s->soil_pulse_timer -= dt * (1.0f + 0.55f * s->env_heat);
     if (s->soil_pulse_timer <= 0.0f) {
         s->soil_pulse_timer = rng_range(s, 220.0f, 480.0f);
         float px = rng_range(s, 16.0f, (float)s->width - 16.0f);
@@ -949,9 +952,10 @@ static void step_environment(Sim *s, float dt) {
             c->nitrifiers = clampf(c->nitrifiers + n_grow - n_decay, 0.10f, 1.0f);
 
             if (!is_sub) {
-                /* Surface gas exchange near waterline */
+                /* Surface gas exchange near waterline (boosted by CPU-load surface ripples) */
                 if ((gy * GRID_CELL) <= s->waterline_y + GRID_CELL) {
-                    c->o2 += (0.85f - c->o2) * (0.065f * dt);
+                    float exch = 0.065f + 0.045f * s->env_agitation;
+                    c->o2 += (0.85f - c->o2) * (exch * dt);
                 }
 
                 /* Suspended microalgae (opportunistically thrives on ammonia spikes + nitrate) */
@@ -979,9 +983,9 @@ static void step_environment(Sim *s, float dt) {
         }
     }
 
-    /* Diffusion & gravity settling of detritus */
+    /* Diffusion & gravity settling of detritus (warm CPU gently boosts thermal convection) */
     memcpy(s->grid_tmp, s->grid, (size_t)(s->grid_w * s->grid_h) * sizeof(Cell));
-    float diff_water = clampf(0.18f * dt, 0.0f, 0.24f);
+    float diff_water = clampf((0.18f + 0.06f * s->env_heat + 0.03f * s->env_agitation) * dt, 0.0f, 0.28f);
     float diff_sub   = clampf(0.025f * dt, 0.0f, 0.07f);
     float settle     = clampf(0.12f * dt, 0.0f, 0.22f);
 
@@ -1214,9 +1218,10 @@ static void step_plants(Sim *s, float dt) {
 
         d->age += dt;
 
-        /* Gentle spatially varying convection eddies keep rafts drifting in open water */
-        float eddy = 0.28f * sinf(d->x * 0.032f + (float)s->sim_time * 0.0045f)
-                   + 0.16f * cosf(d->x * 0.015f - (float)s->sim_time * 0.0022f);
+        /* Gentle spatially varying convection eddies (livened by host thermal heat & load) */
+        float eddy_mul = 1.0f + 0.75f * s->env_heat + 0.45f * s->env_agitation;
+        float eddy = eddy_mul * (0.28f * sinf(d->x * 0.032f + (float)s->sim_time * 0.0045f)
+                               + 0.16f * cosf(d->x * 0.015f - (float)s->sim_time * 0.0022f));
 
         /* Soft wall repulsion prevents rafts from piling into a single corner cell */
         float wall_push = 0.0f;
@@ -1595,7 +1600,7 @@ static void step_shrimp(Sim *s, float dt) {
                 sh->vy = rng_range(s, -8.0f, 5.0f);
                 sh->facing = (sh->vx >= 0.0f) ? 1 : -1;
             } else {
-                sh->state_timer = rng_range(s, 3.5f, 11.0f);
+                sh->state_timer = rng_range(s, 3.5f, 11.0f) * (1.0f - 0.30f * s->env_agitation);
                 sh->vx = rng_range(s, -2.5f, 2.5f);
                 sh->vy = 0.0f;
                 if (fabsf(sh->vx) > 0.3f) sh->facing = (sh->vx >= 0.0f) ? 1 : -1;
@@ -1998,9 +2003,10 @@ static void step_particles(Sim *s, float dt) {
     for (int i = 0; i < MAX_MOTES; i++) {
         Mote *m = &s->motes[i];
         if (!m->active) continue;
-        float drift_x = 0.6f * sinf((float)s->sim_time * 0.25f + m->y * 0.06f);
+        float drift_mul = 1.0f + 0.85f * s->env_heat + 0.65f * s->env_agitation;
+        float drift_x = 0.6f * drift_mul * sinf((float)s->sim_time * 0.25f + m->y * 0.06f);
         m->x += (m->vx + drift_x) * dt;
-        m->y += m->vy * dt;
+        m->y += (m->vy - 0.30f * s->env_heat * sinf(m->x * 0.04f)) * dt;
         float sy = sim_substrate_y_at(s, m->x);
         if (m->x < 2.0f) m->x = (float)s->width - 3.0f;
         if (m->x > (float)s->width - 2.0f) m->x = 3.0f;
@@ -2082,6 +2088,13 @@ static void update_stats(Sim *s) {
     s->stats = st;
 }
 
+void sim_set_sysenv(Sim *s, float heat, float agitation, bool on_ac) {
+    if (!s) return;
+    s->env_heat = clampf(heat, 0.0f, 1.0f);
+    s->env_agitation = clampf(agitation, 0.0f, 1.0f);
+    s->env_on_ac = on_ac;
+}
+
 void sim_step_coarse(Sim *s, float dt, float ambient_light, float season_temp, float max_substep) {
     if (!s || !s->grid) return;
     s->ambient_light = clampf(ambient_light, 0.05f, 1.0f);
@@ -2089,7 +2102,8 @@ void sim_step_coarse(Sim *s, float dt, float ambient_light, float season_temp, f
     if (max_substep < 0.05f) max_substep = 0.05f;
     if (max_substep > 4.0f) max_substep = 4.0f;
 
-    float bio_scale = 0.78f + 0.38f * s->season_temp;
+    float eff_temp = clampf(s->season_temp + 0.25f * s->env_heat, 0.0f, 1.25f);
+    float bio_scale = 0.78f + 0.38f * eff_temp;
 
     float remaining = dt;
     while (remaining > 0.0f) {

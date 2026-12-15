@@ -135,12 +135,11 @@ static void recompute_light(LightController *lc, const BrightnessSensor *bs, flo
     } else {
         /* Pure screen-only reference */
         float l_screen = 0.18f + 0.82f * screen_lifted;
-        /* Diurnal/seasonal solar arc modulated by live screen brightness:
-         * - At night (solar=0): dim moonlit + gentle monitor-glow baseline [0.06..0.22]
-         * - Winter noon (solar~0.52): gentle low-angle light [0.32..0.64]
-         * - Summer noon (solar~0.98): bright sunlit tank [0.54..0.98] */
-        float l_solar_screen = 0.06f + 0.16f * screen_lifted
-                             + solar_irr * (0.46f + 0.30f * screen_lifted);
+        /* Diurnal/seasonal solar arc modulated by live screen brightness & AC desk-lamp glow:
+         * On battery, the indoor desk-lamp/screen-glow floor dims subtly toward natural window light. */
+        float lamp_mul = lc->on_ac ? 1.0f : 0.72f;
+        float l_solar_screen = 0.06f + 0.16f * screen_lifted * lamp_mul
+                             + solar_irr * (0.46f + 0.30f * screen_lifted * (0.85f + 0.15f * lamp_mul));
         float w = clampf(lc->solar_blend, 0.0f, 1.0f);
         final_light = (1.0f - w) * l_screen + w * l_solar_screen;
     }
@@ -167,6 +166,7 @@ void light_init(LightController *lc, float latitude_deg, float solar_blend) {
     lc->latitude_deg = clampf(latitude_deg, -66.0f, 66.0f);
     lc->solar_blend = clampf(solar_blend, 0.0f, 1.0f);
     lc->use_wall_clock = true;
+    lc->on_ac = true;
     lc->virtual_seconds = wall_clock_year_seconds();
     recompute_light(lc, NULL, 0.0f);
 }
@@ -182,6 +182,10 @@ void light_set_clock(LightController *lc, int day_of_year, float hour_of_day) {
 void light_use_wall_clock(LightController *lc) {
     lc->use_wall_clock = true;
     lc->virtual_seconds = wall_clock_year_seconds();
+}
+
+void light_set_ac_power(LightController *lc, bool on_ac) {
+    if (lc) lc->on_ac = on_ac;
 }
 
 void light_shift_hours(LightController *lc, float delta_hours) {

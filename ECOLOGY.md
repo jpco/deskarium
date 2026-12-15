@@ -31,9 +31,9 @@ When a window or display changes dimensions (or a saved state is loaded onto a d
 
 `sim_step(s, dt, ambient_light, season_temp)` subdivides any incoming time delta into sub-steps of at most `0.25 s`. This keeps diffusion, settling, and biological rate equations numerically stable whether running at `1×` real time, `300×` fast-forward in SDL mode, or multi-day headless soak runs.
 
-All metabolic, growth, grazing, and decomposition steps scale by a mild $Q_{10}$-like seasonal thermal factor:
-$$\text{bio\_scale} = 0.78 + 0.38 \cdot \text{season\_temp}$$
-where `season_temp ∈ [0, 1]` lags the solar solstice by ~28 days (peaking in late July in the northern hemisphere, ~`0.78×` in cool winter water up to ~`1.16×` in warm summer water). Cooler winter metabolism naturally helps organisms weather shorter winter photoperiods without starving, while warmer summer water speeds up growth and nutrient cycling. Visual particle motion (`step_particles`) runs at unscaled `step` so bubbles and swaying stay smooth year-round.
+All metabolic, growth, grazing, and decomposition steps scale by a mild $Q_{10}$-like thermal factor combining the lagged seasonal water temperature with smoothed host CPU heat (`env_heat ∈ [0, 1]` mapped from `35–85 °C` with ~`45 s` water thermal inertia via [src/sysenv.c](src/sysenv.c)):
+$$\text{bio\_scale} = 0.78 + 0.38 \cdot \text{clamp}(\text{season\_temp} + 0.25 \cdot \text{env\_heat},\; 0,\; 1.25)$$
+where `season_temp ∈ [0, 1]` lags the solar solstice by ~28 days (peaking in late July in the northern hemisphere, ~`0.78×` in cool idle winter water up to ~`1.25×` in warm summer water beside a hot CPU). Host CPU thermal state (`env_heat`) also gently drives open-water thermal convection (`diff_water` `0.18 -> 0.24`), duckweed eddies, plant sway, mote drift, and deep sediment outgassing frequency, while smoothed CPU load (`env_agitation ∈ [0, 1]` from `/proc/stat`) agitates waterline meniscus ripples and surface $\text{O}_2$ gas exchange (`0.065 -> 0.11 / s`). On battery power (`/sys/class/power_supply/`), the indoor desk-lamp screen-glow floor dims subtly (`0.72×`) toward natural window light and wallpaper mode steps down to `8 FPS`. Visual particle motion (`step_particles`) runs at unscaled `step` so bubbles and swaying stay smooth year-round.
 
 In each sub-step, systems update in a deterministic causal order:
 1. `step_environment` (light propagation, microbial decomposition, gas exchange, phytoplankton, diffusion/settling, glass biofilm)

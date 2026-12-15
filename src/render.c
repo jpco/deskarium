@@ -79,9 +79,13 @@ static void draw_line_blend(uint32_t *fb, int w, int h,
 
 static float waterline_at(const Sim *s, int x) {
     float t = (float)s->sim_time;
+    float ag = s->env_agitation;
+    float amp1 = 0.85f + 0.75f * ag;
+    float amp2 = 0.45f + 0.40f * ag;
+    float spd  = 1.0f  + 0.55f * ag;
     return (float)s->waterline_y
-         + 0.85f * sinf((float)x * 0.055f + t * 1.15f)
-         + 0.45f * sinf((float)x * 0.13f - t * 0.72f);
+         + amp1 * sinf((float)x * 0.055f + t * 1.15f * spd)
+         + amp2 * sinf((float)x * 0.13f  - t * 0.72f * spd);
 }
 
 static float sample_surface_shade(const Sim *s, float x) {
@@ -294,6 +298,7 @@ static void render_plants(uint32_t *fb, const Sim *s) {
     int W = s->width, H = s->height, wl = s->waterline_y;
     float L = clampf(s->ambient_light, 0.20f, 1.0f);
     float t = (float)s->sim_time;
+    float sway_mul = 1.0f + 0.35f * s->env_heat + 0.25f * s->env_agitation;
 
     for (int i = 0; i < MAX_PLANTS; i++) {
         const Plant *p = &s->plants[i];
@@ -331,7 +336,7 @@ static void render_plants(uint32_t *fb, const Sim *s) {
                 float curl = (b == 0 ? 1.0f : (b == 1 ? -1.1f : 0.7f));
                 for (int k = 0; k < b_segs; k++) {
                     float f = (float)k / fmaxf(1.0f, (float)b_segs);
-                    float sway = sinf(t * 0.95f + p->phase + f * 2.2f + b * 0.7f) * (3.8f * f * f)
+                    float sway = sinf(t * 0.95f + p->phase + f * 2.2f + b * 0.7f) * (3.8f * sway_mul * f * f)
                                + curl * (3.2f * f * f);
                     int px = (int)roundf(bx0 + sway);
                     int py = (int)roundf(base_y - (float)k);
@@ -347,7 +352,7 @@ static void render_plants(uint32_t *fb, const Sim *s) {
         } else {
             for (int k = 0; k < segs; k++) {
                 float f = (float)k / fmaxf(1.0f, (float)segs);
-                float sway = sinf(t * 0.85f + p->phase + f * 1.8f) * (2.6f * f * f);
+                float sway = sinf(t * 0.85f + p->phase + f * 1.8f) * (2.6f * sway_mul * f * f);
                 int sx = (int)roundf(p->x + sway);
                 int sy = (int)roundf(base_y - (float)k);
                 if (sy <= wl + 1) break;
@@ -371,7 +376,7 @@ static void render_plants(uint32_t *fb, const Sim *s) {
                     }
                 }
             }
-            float top_sway = sinf(t * 0.85f + p->phase + 1.8f) * 2.6f;
+            float top_sway = sinf(t * 0.85f + p->phase + 1.8f) * (2.6f * sway_mul);
             int tx = (int)roundf(p->x + top_sway);
             int ty = (int)roundf(base_y - (float)segs);
             if (ty > wl + 2) {
@@ -1080,21 +1085,38 @@ static void render_hud(uint32_t *fb, const Sim *s, const BrightnessSensor *bs,
              s->stats.snails, s->stats.eggs, s->stats.shrimp,
              s->stats.microfauna, s->stats.hydra, s->stats.propagules);
 
+    char sys_tag[40] = "";
+    if (opt && opt->sysenv && (opt->sysenv->enabled || opt->sysenv->override_heat ||
+                               opt->sysenv->override_load || opt->sysenv->override_ac)) {
+        const SysEnv *se = opt->sysenv;
+        int temp_c = se->override_heat
+            ? (int)roundf(35.0f + se->override_heat_val * 50.0f)
+            : (int)roundf(se->raw_temp_c);
+        int load_pct = (int)roundf(se->smoothed_load * 100.0f);
+        if (!se->on_ac && se->battery_pct >= 0) {
+            snprintf(sys_tag, sizeof(sys_tag), " %dC %d%% BAT:%d%%", temp_c, load_pct, se->battery_pct);
+        } else {
+            snprintf(sys_tag, sizeof(sys_tag), " %dC %d%% %s", temp_c, load_pct, se->on_ac ? "AC" : "BAT");
+        }
+    }
+
     if (ls) {
         int hh = (int)floorf(ls->hour_of_day);
         int mm = (int)floorf((ls->hour_of_day - (float)hh) * 60.0f);
         snprintf(line3, sizeof(line3),
-                 "%s %02d %02d:%02d SUN:%2d%% CLD:%2d%% %dX%d %.0fX%s [H]HUD",
+                 "%s %02d %02d:%02d SUN:%2d%% CLD:%2d%%%s %dX%d %.0fX%s",
                  light_month_abbrev(ls->month), ls->day_of_month, hh, mm,
                  (int)roundf(ls->solar_irradiance * 100.0f),
                  (int)roundf(s->weather_cloud * 100.0f),
+                 sys_tag,
                  W, H,
                  opt ? opt->sim_speed : 1.0f,
                  (opt && opt->paused) ? " P" : "");
     } else {
         snprintf(line3, sizeof(line3),
-                 "CLD:%2d%% %dX%d SPD:%.0fX%s [H]HUD [SPC]PAUSE",
+                 "CLD:%2d%%%s %dX%d SPD:%.0fX%s [H]HUD",
                  (int)roundf(s->weather_cloud * 100.0f),
+                 sys_tag,
                  W, H,
                  opt ? opt->sim_speed : 1.0f,
                  (opt && opt->paused) ? " PAUSED" : "");

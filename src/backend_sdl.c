@@ -24,7 +24,7 @@ static bool recreate_buffers(SDL_Renderer *ren, int w, int h,
     return true;
 }
 
-int run_sdl_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, const AppConfig *cfg) {
+int run_sdl_backend(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightController *lc, const AppConfig *cfg) {
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         fprintf(stderr, "deskarium: SDL_Init failed: %s\n", SDL_GetError());
         return 1;
@@ -69,7 +69,8 @@ int run_sdl_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, const A
         .has_bg_color = cfg->has_bg_color,
         .bg_r = cfg->bg_r, .bg_g = cfg->bg_g, .bg_b = cfg->bg_b,
         .has_water_color = cfg->has_water_color,
-        .water_r = cfg->water_r, .water_g = cfg->water_g, .water_b = cfg->water_b
+        .water_r = cfg->water_r, .water_g = cfg->water_g, .water_b = cfg->water_b,
+        .sysenv = se
     };
 
     int target_fps = (cfg->fps > 0) ? cfg->fps : 30;
@@ -187,6 +188,9 @@ int run_sdl_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, const A
         last_wall = now_wall;
 
         brightness_update(bs, dt_real);
+        sysenv_update(se, dt_real);
+        light_set_ac_power(lc, se->on_ac);
+        sim_set_sysenv(sim, se->smoothed_heat, se->smoothed_load, se->on_ac);
         double dt_sim = opt.paused ? 0.0 : (dt_real * (double)opt.sim_speed);
         light_update(lc, bs, dt_sim, opt.paused ? 0.0f : opt.sim_speed, sim->weather_cloud);
         if (!opt.paused) {

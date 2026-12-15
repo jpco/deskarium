@@ -401,7 +401,7 @@ static const struct wl_registry_listener registry_listener = {
     .global_remove = registry_global_remove,
 };
 
-int run_wayland_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, const AppConfig *cfg) {
+int run_wayland_backend(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightController *lc, const AppConfig *cfg) {
     WlState st;
     memset(&st, 0, sizeof(st));
     st.target_output_name = cfg->output_name;
@@ -458,11 +458,13 @@ int run_wayland_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, con
         .has_bg_color = cfg->has_bg_color,
         .bg_r = cfg->bg_r, .bg_g = cfg->bg_g, .bg_b = cfg->bg_b,
         .has_water_color = cfg->has_water_color,
-        .water_r = cfg->water_r, .water_g = cfg->water_g, .water_b = cfg->water_b
+        .water_r = cfg->water_r, .water_g = cfg->water_g, .water_b = cfg->water_b,
+        .sysenv = se
     };
 
-    int target_fps = (cfg->fps > 0) ? cfg->fps : 15;
-    double frame_period = 1.0 / (double)target_fps;
+    bool fixed_fps = (cfg->fps > 0);
+    int ac_fps = fixed_fps ? cfg->fps : 15;
+    int bat_fps = fixed_fps ? cfg->fps : 8;
     const double occluded_sim_period = 0.5; /* 2 Hz sim-only heartbeat while occluded */
     double last_time = now_monotonic();
     double next_frame = last_time;
@@ -533,8 +535,15 @@ int run_wayland_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, con
         if (dt_real > 2.0) dt_real = 2.0;
         if (dt_real < 0.001) dt_real = 0.001;
         next_sim = now + occluded_sim_period;
+
+        brightness_update(bs, dt_real);
+        sysenv_update(se, dt_real);
+        light_set_ac_power(lc, se->on_ac);
+        sim_set_sysenv(sim, se->smoothed_heat, se->smoothed_load, se->on_ac);
+
         if (do_render) {
-            next_frame = now + frame_period;
+            int cur_fps = se->on_ac ? ac_fps : bat_fps;
+            next_frame = now + 1.0 / (double)cur_fps;
         }
 
         /* Detect system suspend/resume while running in background */
@@ -569,7 +578,6 @@ int run_wayland_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, con
             }
         }
 
-        brightness_update(bs, dt_real);
         double dt_sim = dt_real * (double)opt.sim_speed;
         light_update(lc, bs, dt_sim, opt.sim_speed, sim->weather_cloud);
         sim_step(sim, (float)dt_sim, lc->state.ambient_light, lc->state.season_temp);
