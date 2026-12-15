@@ -57,7 +57,7 @@ static int run_headless(Sim *sim, BrightnessSensor *bs, LightController *lc, con
     printf("deskarium headless sim: duration=%.0fs seed=%llu lat=%.1f blend=%.2f (%s)\n",
            total, (unsigned long long)cfg->seed, lc->latitude_deg, lc->solar_blend,
            bs->override_enabled ? "manual" : (bs->has_sensor ? bs->device_name : "default"));
-    printf("   time(s) |    date    |  sun | light |   O2 | nutr | detr | alga | biof | plt  dw wrm snl egg shr mic hyd\n");
+    printf("   time(s) |    date    | cld |  sun | light |   O2 |  NH3 |  NO3 | detr | alga | biof | plt  dw wrm snl egg shr mic hyd\n");
 
     while (elapsed <= total + 1e-6) {
         if (elapsed >= next_report - 1e-6) {
@@ -65,10 +65,10 @@ static int run_headless(Sim *sim, BrightnessSensor *bs, LightController *lc, con
             const LightState *ls = &lc->state;
             int hh = (int)floorf(ls->hour_of_day);
             int mm = (int)floorf((ls->hour_of_day - (float)hh) * 60.0f);
-            printf("%10.0f | %s %02d %02d:%02d | %4.2f | %5.2f | %4.2f | %4.2f | %4.2f | %4.2f | %4.2f | %3d %3d %3d %3d %3d %3d %3d %3d\n",
+            printf("%10.0f | %s %02d %02d:%02d | %3.0f%%| %4.2f | %5.2f | %4.2f | %4.2f | %4.2f | %4.2f | %4.2f | %4.2f | %3d %3d %3d %3d %3d %3d %3d %3d\n",
                    elapsed, light_month_abbrev(ls->month), ls->day_of_month, hh, mm,
-                   ls->solar_irradiance, sim->ambient_light,
-                   st->avg_o2, st->avg_nutrients, st->avg_detritus,
+                   sim->weather_cloud * 100.0f, ls->solar_irradiance, sim->ambient_light,
+                   st->avg_o2, st->avg_ammonia, st->avg_nitrate, st->avg_detritus,
                    st->avg_water_algae, st->avg_biofilm,
                    st->plants, st->duckweed, st->worms, st->snails,
                    st->eggs, st->shrimp, st->microfauna, st->hydra);
@@ -76,7 +76,7 @@ static int run_headless(Sim *sim, BrightnessSensor *bs, LightController *lc, con
         }
         if (elapsed >= total) break;
         float dt = (float)fmin(1.0, total - elapsed);
-        light_update(lc, bs, (double)dt, 0.0f);
+        light_update(lc, bs, (double)dt, 0.0f, sim->weather_cloud);
         sim_step(sim, dt, lc->state.ambient_light, lc->state.season_temp);
         elapsed += dt;
     }
@@ -208,7 +208,7 @@ int main(int argc, char **argv) {
         float hr = (cfg.start_hour >= 0.0f) ? cfg.start_hour : lc.state.hour_of_day;
         light_set_clock(&lc, day, hr);
     }
-    light_update(&lc, &bs, 0.0, 0.0f);
+    light_update(&lc, &bs, 0.0, 0.0f, 0.0f);
 
     Sim *sim = calloc(1, sizeof(Sim));
     if (!sim) {
@@ -240,6 +240,7 @@ int main(int argc, char **argv) {
     } else if (cfg.init_width != DEFAULT_TANK_W || cfg.init_height != DEFAULT_TANK_H) {
         sim_resize(sim, cfg.init_width, cfg.init_height);
     }
+    light_update(&lc, &bs, 0.0, 0.0f, sim->weather_cloud);
     /* Warm up 1 tick so stats & local light grid are populated */
     sim_step(sim, 0.05f, lc.state.ambient_light, lc.state.season_temp);
 

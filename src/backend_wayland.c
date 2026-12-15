@@ -488,7 +488,7 @@ int run_wayland_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, con
 
         brightness_update(bs, dt_real);
         double dt_sim = dt_real * (double)opt.sim_speed;
-        light_update(lc, bs, dt_sim, opt.sim_speed);
+        light_update(lc, bs, dt_sim, opt.sim_speed, sim->weather_cloud);
         sim_step(sim, (float)dt_sim, lc->state.ambient_light, lc->state.season_temp);
 
         if (cfg->persist && cfg->state_path[0] != '\0') {

@@ -8,7 +8,8 @@
 
 typedef struct {
     float ambient_light;    /* Final blended ecological irradiance [0.06, 1.0] */
-    float solar_irradiance; /* Pure astronomical solar factor [0.0, 1.0] */
+    float solar_irradiance; /* Astronomical solar factor after cloud attenuation [0.0, 1.0] */
+    float cloud_cover;      /* Current overcast weather factor [0.0..0.75] */
     float screen_light;     /* Gamma-lifted display brightness [0.0, 1.0] */
     float sun_elevation_deg;/* Solar altitude angle in degrees [-90, +90] */
     float sun_slant;        /* Horizontal ray slope (-0.45 morning .. +0.45 evening) */
@@ -40,9 +41,9 @@ void light_shift_hours(LightController *lc, float delta_hours);
 void light_shift_days(LightController *lc, float delta_days);
 
 /* Advance clock (by dt_sim when virtual or sped up; syncs to wall clock when live at 1x)
- * and recompute blended LightState from BrightnessSensor + solar position. */
+ * and recompute blended LightState from BrightnessSensor + solar position + weather cloud cover. */
 void light_update(LightController *lc, const BrightnessSensor *bs,
-                  double dt_sim, float sim_speed);
+                  double dt_sim, float sim_speed, float cloud_cover);
 
 const char *light_month_abbrev(int month);
 

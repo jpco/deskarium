@@ -133,6 +133,7 @@ static void render_water_and_air(uint32_t *fb, const Sim *s, const LightState *l
     float warm  = ls ? ls->twilight_warmth : 0.0f;
     float night = ls ? ls->night_factor : 0.0f;
     float stemp = ls ? ls->season_temp : 0.5f;
+    float cloud = ls ? ls->cloud_cover : s->weather_cloud;
     float t = (float)s->sim_time;
 
     for (int x = 0; x < W; x++) {
@@ -172,14 +173,14 @@ static void render_water_and_air(uint32_t *fb, const Sim *s, const LightState *l
                 float ray_open = 1.0f - sample_surface_shade(s, ray_x);
                 float wave1 = 0.5f + 0.5f * sinf(ray_x * 0.075f + t * 0.35f);
                 float wave2 = 0.5f + 0.5f * sinf(ray_x * 0.16f - t * 0.22f + 1.4f);
-                float day_beam = (1.0f - 0.78f * night);
+                float day_beam = (1.0f - 0.78f * night) * (1.0f - 0.72f * cloud);
                 float shaft = powf(wave1 * 0.65f + wave2 * 0.35f, 2.2f)
                             * ray_open * (1.0f - depth * 0.82f) * L * day_beam;
 
                 float caustic = (depth < 0.16f)
                     ? (1.0f - depth / 0.16f)
                       * powf(0.5f + 0.5f * sinf((float)x * 0.19f + t * 1.4f), 3.0f)
-                      * (0.28f * night + L * (1.0f - 0.6f * night)) * (1.0f - shade)
+                      * (0.28f * night + L * (1.0f - 0.6f * night) * (1.0f - 0.5f * cloud)) * (1.0f - shade)
                     : 0.0f;
 
                 r += shaft * (18.0f + 26.0f * warm) + caustic * (22.0f + 24.0f * warm);
@@ -217,18 +218,20 @@ static void render_plants(uint32_t *fb, const Sim *s) {
         int segs = (int)p->height;
         if (segs < 4) continue;
 
-        float h = p->health;
-        int dark_r = (int)((20 + (1.0f - h) * 32) * (0.45f + 0.55f * L));
-        int dark_g = (int)((64 + (p->variant * 6)) * (0.45f + 0.55f * L));
-        int dark_b = (int)((34 + (p->kind == PLANT_VAL ? 8 : 0)) * (0.45f + 0.55f * L));
+        /* Vibrant green when healthy -> olive-gold -> warm russet-tan during senescence */
+        float h = clampf(p->health, 0.10f, 1.0f);
+        float sen = 1.0f - h;
+        int dark_r = (int)((20 + sen * 68) * (0.45f + 0.55f * L));
+        int dark_g = (int)((64 + (p->variant * 6) - sen * 12) * (0.45f + 0.55f * L));
+        int dark_b = (int)((34 + (p->kind == PLANT_VAL ? 8 : 0) - sen * 16) * (0.45f + 0.55f * L));
 
-        int mid_r  = (int)((36 + (1.0f - h) * 44) * (0.48f + 0.52f * L));
-        int mid_g  = (int)((108 + (p->variant * 8)) * (0.48f + 0.52f * L));
-        int mid_b  = (int)((46 + (p->kind == PLANT_VAL ? 12 : 0)) * (0.48f + 0.52f * L));
+        int mid_r  = (int)((36 + sen * 92) * (0.48f + 0.52f * L));
+        int mid_g  = (int)((108 + (p->variant * 8) - sen * 24) * (0.48f + 0.52f * L));
+        int mid_b  = (int)((46 + (p->kind == PLANT_VAL ? 12 : 0) - sen * 24) * (0.48f + 0.52f * L));
 
-        int hi_r   = (int)((78 + (1.0f - h) * 48) * (0.50f + 0.50f * L));
-        int hi_g   = (int)((162 + (p->variant * 8)) * (0.50f + 0.50f * L));
-        int hi_b   = (int)((64 + (p->kind == PLANT_VAL ? 12 : 4)) * (0.50f + 0.50f * L));
+        int hi_r   = (int)((78 + sen * 86) * (0.50f + 0.50f * L));
+        int hi_g   = (int)((162 + (p->variant * 8) - sen * 42) * (0.50f + 0.50f * L));
+        int hi_b   = (int)((64 + (p->kind == PLANT_VAL ? 12 : 4) - sen * 30) * (0.50f + 0.50f * L));
 
         uint32_t c_dark = rgb(dark_r, dark_g, dark_b);
         uint32_t c_mid  = rgb(mid_r, mid_g, mid_b);
@@ -493,25 +496,38 @@ static void render_water_life(uint32_t *fb, const Sim *s) {
         bg = (int)(bg * light_mul);
         bb = (int)(bb * light_mul);
 
-        blend_px(fb, W, H, x + f * 2, y - 1, br, bg, bb, 0.92f);
-        blend_px(fb, W, H, x + f * 1, y - 1, br + 15, bg + 12, bb + 10, 0.95f);
-        blend_px(fb, W, H, x,         y - 1, br, bg, bb, 0.92f);
-        blend_px(fb, W, H, x - f * 1, y - 1, br - 10, bg - 10, bb - 10, 0.88f);
-        blend_px(fb, W, H, x - f * 2, y,     br - 15, bg - 15, bb - 15, 0.85f);
-        blend_px(fb, W, H, x - f * 3, y + 1, br - 20, bg - 20, bb - 20, 0.72f);
-        blend_px(fb, W, H, x - f * 3, y,     br - 20, bg - 20, bb - 20, 0.55f);
-
-        put_px(fb, W, H, x + f * 2, y - 2, rgb(18, 22, 24));
-
         int kick = ((int)sh->anim_phase) & 1;
-        blend_px(fb, W, H, x + f * 1, y + kick, br, bg, bb, 0.65f);
-        blend_px(fb, W, H, x,         y + (1 - kick), br, bg, bb, 0.65f);
-        blend_px(fb, W, H, x - f * 1, y + kick, br, bg, bb, 0.55f);
+        if (sh->size < 0.78f) {
+            /* Compact juvenile dwarf shrimp */
+            blend_px(fb, W, H, x + f * 1, y - 1, br + 12, bg + 10, bb + 8, 0.90f);
+            blend_px(fb, W, H, x,         y - 1, br, bg, bb, 0.88f);
+            blend_px(fb, W, H, x - f * 1, y,     br - 12, bg - 12, bb - 12, 0.82f);
+            blend_px(fb, W, H, x - f * 2, y,     br - 18, bg - 18, bb - 18, 0.62f);
+            put_px(fb, W, H, x + f * 1, y - 2, rgb(18, 22, 24));
+            blend_px(fb, W, H, x,         y + kick, br, bg, bb, 0.55f);
+            blend_px(fb, W, H, x + f * 2, y - 2, 220, 224, 212, 0.42f);
+            blend_px(fb, W, H, x + f * 3, y - 2 - kick, 220, 224, 212, 0.28f);
+        } else {
+            /* Full adult dwarf shrimp */
+            blend_px(fb, W, H, x + f * 2, y - 1, br, bg, bb, 0.92f);
+            blend_px(fb, W, H, x + f * 1, y - 1, br + 15, bg + 12, bb + 10, 0.95f);
+            blend_px(fb, W, H, x,         y - 1, br, bg, bb, 0.92f);
+            blend_px(fb, W, H, x - f * 1, y - 1, br - 10, bg - 10, bb - 10, 0.88f);
+            blend_px(fb, W, H, x - f * 2, y,     br - 15, bg - 15, bb - 15, 0.85f);
+            blend_px(fb, W, H, x - f * 3, y + 1, br - 20, bg - 20, bb - 20, 0.72f);
+            blend_px(fb, W, H, x - f * 3, y,     br - 20, bg - 20, bb - 20, 0.55f);
 
-        int ant_y = y - 2 - (kick ? 0 : 1);
-        blend_px(fb, W, H, x + f * 3, y - 2, 220, 224, 212, 0.50f);
-        blend_px(fb, W, H, x + f * 4, ant_y, 220, 224, 212, 0.35f);
-        blend_px(fb, W, H, x + f * 5, ant_y, 220, 224, 212, 0.22f);
+            put_px(fb, W, H, x + f * 2, y - 2, rgb(18, 22, 24));
+
+            blend_px(fb, W, H, x + f * 1, y + kick, br, bg, bb, 0.65f);
+            blend_px(fb, W, H, x,         y + (1 - kick), br, bg, bb, 0.65f);
+            blend_px(fb, W, H, x - f * 1, y + kick, br, bg, bb, 0.55f);
+
+            int ant_y = y - 2 - (kick ? 0 : 1);
+            blend_px(fb, W, H, x + f * 3, y - 2, 220, 224, 212, 0.50f);
+            blend_px(fb, W, H, x + f * 4, ant_y, 220, 224, 212, 0.35f);
+            blend_px(fb, W, H, x + f * 5, ant_y, 220, 224, 212, 0.22f);
+        }
     }
 
     for (int i = 0; i < MAX_BUBBLES; i++) {
@@ -519,11 +535,18 @@ static void render_water_life(uint32_t *fb, const Sim *s) {
         if (!b->active) continue;
         int bx = (int)roundf(b->x);
         int by = (int)roundf(b->y);
-        blend_px(fb, W, H, bx, by, 210, 248, 255, 0.78f);
-        if (b->radius > 1.0f) {
-            blend_px(fb, W, H, bx + 1, by, 140, 215, 232, 0.42f);
-            blend_px(fb, W, H, bx, by + 1, 120, 196, 214, 0.38f);
-            blend_px(fb, W, H, bx + 1, by + 1, 170, 230, 242, 0.45f);
+        if (b->from_soil) {
+            blend_px(fb, W, H, bx, by, 228, 246, 232, 0.82f);
+            blend_px(fb, W, H, bx + 1, by, 165, 218, 212, 0.50f);
+            blend_px(fb, W, H, bx, by + 1, 145, 200, 196, 0.45f);
+            blend_px(fb, W, H, bx + 1, by + 1, 190, 232, 224, 0.52f);
+        } else {
+            blend_px(fb, W, H, bx, by, 210, 248, 255, 0.78f);
+            if (b->radius > 1.0f) {
+                blend_px(fb, W, H, bx + 1, by, 140, 215, 232, 0.42f);
+                blend_px(fb, W, H, bx, by + 1, 120, 196, 214, 0.38f);
+                blend_px(fb, W, H, bx + 1, by + 1, 170, 230, 242, 0.45f);
+            }
         }
     }
 }
@@ -595,8 +618,8 @@ static void render_glass_pane(uint32_t *fb, const Sim *s, bool boost_biofilm, bo
             float bf = sample_biofilm(s, (float)x, (float)y);
             if (bf < 0.04f) continue;
 
-            float strength = boost_biofilm ? clampf(bf * 1.4f, 0.0f, 0.85f)
-                                           : clampf((bf - 0.04f) * 0.48f, 0.0f, 0.42f);
+            float strength = boost_biofilm ? clampf(bf * 1.45f, 0.0f, 0.85f)
+                                           : clampf((bf - 0.03f) * 0.56f, 0.0f, 0.48f);
 
             float d = bayer4(x, y);
             if (bf > 0.12f && d < strength * 1.35f) {
@@ -668,17 +691,24 @@ static void render_glass_pane(uint32_t *fb, const Sim *s, bool boost_biofilm, bo
 
         int cx = (int)roundf(sn->x - hx * 1.0f);
         int cy = (int)roundf(sn->y - hy * 1.0f);
-        int rad = (sn->size > 1.05f) ? 2 : 1;
-        for (int dy = -rad; dy <= rad; dy++) {
-            for (int dx = -rad; dx <= rad; dx++) {
-                int d2 = dx * dx + dy * dy;
-                if (d2 <= rad * rad + 1) {
-                    int mod = (dx == -rad || dy == -rad) ? 26 : ((dx == rad || dy == rad) ? -28 : 0);
-                    put_px(fb, W, H, cx + dx, cy + dy, rgb(sh_r + mod, sh_g + mod, sh_b + mod));
+        if (sn->size < 0.72f) {
+            /* Tiny baby snail */
+            put_px(fb, W, H, cx, cy, rgb(sh_r + 22, sh_g + 22, sh_b + 16));
+            blend_px(fb, W, H, cx + 1, cy, sh_r, sh_g, sh_b, 0.80f);
+            blend_px(fb, W, H, cx, cy + 1, sh_r - 12, sh_g - 12, sh_b - 10, 0.75f);
+        } else {
+            int rad = (sn->size > 1.04f) ? 2 : 1;
+            for (int dy = -rad; dy <= rad; dy++) {
+                for (int dx = -rad; dx <= rad; dx++) {
+                    int d2 = dx * dx + dy * dy;
+                    if (d2 <= rad * rad + 1) {
+                        int mod = (dx == -rad || dy == -rad) ? 26 : ((dx == rad || dy == rad) ? -28 : 0);
+                        put_px(fb, W, H, cx + dx, cy + dy, rgb(sh_r + mod, sh_g + mod, sh_b + mod));
+                    }
                 }
             }
+            put_px(fb, W, H, cx, cy, rgb(sh_r + 36, sh_g + 28, sh_b + 16));
         }
-        put_px(fb, W, H, cx, cy, rgb(sh_r + 36, sh_g + 28, sh_b + 16));
     }
 
     for (int y = 0; y < H; y++) {
@@ -776,7 +806,7 @@ static void render_hud(uint32_t *fb, const Sim *s, const BrightnessSensor *bs,
                        const LightState *ls, const RenderOptions *opt) {
     int W = s->width, H = s->height;
     int box_r = W - 4;
-    if (box_r > 324) box_r = 324;
+    if (box_r > 356) box_r = 356;
     if (box_r < 20) return;
 
     for (int y = 4; y < 32 && y < H - 4; y++) {
@@ -785,24 +815,25 @@ static void render_hud(uint32_t *fb, const Sim *s, const BrightnessSensor *bs,
         }
     }
 
-    char line1[128];
-    char line2[128];
-    char line3[128];
+    char line1[144];
+    char line2[144];
+    char line3[144];
 
     const char *src_tag = (bs && bs->override_enabled) ? "MAN"
                         : ((bs && bs->has_sensor) ? "BL+S" : "SUN");
 
     snprintf(line1, sizeof(line1),
-             "LGT:%3d%%[%s] O2:%3d%% NUTR:%2d DETR:%2d BIOF:%2d ALGA:%2d",
+             "LGT:%2d%%[%s] O2:%3d NH3:%2d NO3:%2d DET:%2d BIO:%2d ALG:%2d",
              (int)roundf(s->ambient_light * 100.0f), src_tag,
              (int)roundf(s->stats.avg_o2 * 100.0f),
-             (int)roundf(s->stats.avg_nutrients * 100.0f),
+             (int)roundf(s->stats.avg_ammonia * 100.0f),
+             (int)roundf(s->stats.avg_nitrate * 100.0f),
              (int)roundf(s->stats.avg_detritus * 100.0f),
              (int)roundf(s->stats.avg_biofilm * 100.0f),
              (int)roundf(s->stats.avg_water_algae * 100.0f));
 
     snprintf(line2, sizeof(line2),
-             "PLT:%2d DW:%2d WRM:%2d SNL:%2d EGG:%2d SHR:%2d MIC:%2d HYD:%2d",
+             "PLT:%2d DW:%2d WRM:%2d SNL:%2d EGG:%2d SHR:%2d MIC:%3d HYD:%2d",
              s->stats.plants, s->stats.duckweed, s->stats.worms,
              s->stats.snails, s->stats.eggs, s->stats.shrimp,
              s->stats.microfauna, s->stats.hydra);
@@ -811,15 +842,17 @@ static void render_hud(uint32_t *fb, const Sim *s, const BrightnessSensor *bs,
         int hh = (int)floorf(ls->hour_of_day);
         int mm = (int)floorf((ls->hour_of_day - (float)hh) * 60.0f);
         snprintf(line3, sizeof(line3),
-                 "%s %02d %02d:%02d SUN:%3d%% %dX%d SPD:%.0fX%s [H]HUD [,.]HR",
+                 "%s %02d %02d:%02d SUN:%2d%% CLD:%2d%% %dX%d %.0fX%s [H]HUD",
                  light_month_abbrev(ls->month), ls->day_of_month, hh, mm,
                  (int)roundf(ls->solar_irradiance * 100.0f),
+                 (int)roundf(s->weather_cloud * 100.0f),
                  W, H,
                  opt ? opt->sim_speed : 1.0f,
                  (opt && opt->paused) ? " P" : "");
     } else {
         snprintf(line3, sizeof(line3),
-                 "%dX%d SPD:%.0fX%s  [H]HUD [SPC]PAUSE [1-4]SPD",
+                 "CLD:%2d%% %dX%d SPD:%.0fX%s [H]HUD [SPC]PAUSE",
+                 (int)roundf(s->weather_cloud * 100.0f),
                  W, H,
                  opt ? opt->sim_speed : 1.0f,
                  (opt && opt->paused) ? " PAUSED" : "");

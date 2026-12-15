@@ -60,7 +60,8 @@ const char *light_month_abbrev(int month) {
     return names[month - 1];
 }
 
-static void recompute_light(LightController *lc, const BrightnessSensor *bs) {
+static void recompute_light(LightController *lc, const BrightnessSensor *bs, float cloud_cover) {
+    cloud_cover = clampf(cloud_cover, 0.0f, 0.75f);
     /* Wrap virtual_seconds into [0, SECONDS_PER_YEAR) */
     double ysec = fmod(lc->virtual_seconds, SECONDS_PER_YEAR);
     if (ysec < 0.0) ysec += SECONDS_PER_YEAR;
@@ -99,17 +100,18 @@ static void recompute_light(LightController *lc, const BrightnessSensor *bs) {
     float max_sin_alt = sinf(lat_rad) * sinf(summer_decl) + cosf(lat_rad) * cosf(summer_decl);
     if (max_sin_alt < 0.35f) max_sin_alt = 0.35f;
 
-    /* Smooth twilight ramp from civil twilight (-7 deg) into full daylight */
+    /* Smooth twilight ramp from civil twilight (-7 deg) into full daylight,
+     * modulated gently by slow weather cloud cover. */
     float twilight_ramp = smoothstep(-7.0f, 8.0f, alt_deg);
     float direct_sun = clampf(sin_alt / max_sin_alt, 0.0f, 1.0f);
     /* Soft atmospheric scattering lifts low-angle sun slightly */
-    float solar_irr = twilight_ramp * (0.14f + 0.86f * powf(direct_sun, 0.78f));
-    solar_irr = clampf(solar_irr, 0.0f, 1.0f);
+    float clear_irr = twilight_ramp * (0.14f + 0.86f * powf(direct_sun, 0.78f));
+    float solar_irr = clampf(clear_irr * (1.0f - 0.62f * cloud_cover), 0.0f, 1.0f);
 
-    /* Dawn/dusk golden warmth peaks right around horizon (-4..+14 deg) */
+    /* Dawn/dusk golden warmth peaks right around horizon (-4..+14 deg), muted on overcast days */
     float warm_up   = smoothstep(-6.0f, 2.0f, alt_deg);
     float warm_down = 1.0f - smoothstep(4.0f, 18.0f, alt_deg);
-    float warmth = clampf(warm_up * warm_down, 0.0f, 1.0f);
+    float warmth = clampf(warm_up * warm_down * (1.0f - 0.65f * cloud_cover), 0.0f, 1.0f);
 
     /* Night factor: 1.0 below -6 deg, 0.0 above +6 deg */
     float night = 1.0f - smoothstep(-6.0f, 6.0f, alt_deg);
@@ -146,6 +148,7 @@ static void recompute_light(LightController *lc, const BrightnessSensor *bs) {
     LightState *st = &lc->state;
     st->ambient_light = clampf(final_light, 0.06f, 1.0f);
     st->solar_irradiance = solar_irr;
+    st->cloud_cover = cloud_cover;
     st->screen_light = screen_lifted;
     st->sun_elevation_deg = alt_deg;
     st->sun_slant = slant;
@@ -165,7 +168,7 @@ void light_init(LightController *lc, float latitude_deg, float solar_blend) {
     lc->solar_blend = clampf(solar_blend, 0.0f, 1.0f);
     lc->use_wall_clock = true;
     lc->virtual_seconds = wall_clock_year_seconds();
-    recompute_light(lc, NULL);
+    recompute_light(lc, NULL, 0.0f);
 }
 
 void light_set_clock(LightController *lc, int day_of_year, float hour_of_day) {
@@ -192,11 +195,11 @@ void light_shift_days(LightController *lc, float delta_days) {
 }
 
 void light_update(LightController *lc, const BrightnessSensor *bs,
-                  double dt_sim, float sim_speed) {
+                  double dt_sim, float sim_speed, float cloud_cover) {
     if (lc->use_wall_clock && fabsf(sim_speed - 1.0f) < 0.01f) {
         lc->virtual_seconds = wall_clock_year_seconds();
     } else {
         lc->virtual_seconds += dt_sim;
     }
-    recompute_light(lc, bs);
+    recompute_light(lc, bs, cloud_cover);
 }

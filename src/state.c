@@ -65,9 +65,11 @@ static void write_grid_field(FILE *f, const Sim *s, const char *section, int fie
             float v = 0.0f;
             switch (field_id) {
                 case 0: v = c->o2; break;
-                case 1: v = c->nutrients; break;
-                case 2: v = c->detritus; break;
-                case 3: v = c->water_algae; break;
+                case 1: v = c->ammonia; break;
+                case 2: v = c->nitrate; break;
+                case 3: v = c->nitrifiers; break;
+                case 4: v = c->detritus; break;
+                case 5: v = c->water_algae; break;
                 default: break;
             }
             fprintf(f, " %.3f", (double)v);
@@ -101,6 +103,9 @@ bool state_save(const char *path, const Sim *sim, int64_t saved_unix_time) {
     fprintf(f, "sim_time %.4f\n", sim->sim_time);
     fprintf(f, "ambient_light %.4f\n", (double)sim->ambient_light);
     fprintf(f, "season_temp %.4f\n", (double)sim->season_temp);
+    fprintf(f, "weather %.4f %.4f %.2f %.2f\n",
+            (double)sim->weather_cloud, (double)sim->weather_target,
+            (double)sim->weather_timer, (double)sim->soil_pulse_timer);
     fprintf(f, "dormant %.3f %.3f %.3f %.3f %.3f %.3f %.3f\n",
             (double)sim->dormant_plant, (double)sim->dormant_duckweed,
             (double)sim->dormant_worm, (double)sim->dormant_snail,
@@ -126,9 +131,11 @@ bool state_save(const char *path, const Sim *sim, int64_t saved_unix_time) {
     }
 
     write_grid_field(f, sim, "grid_o2", 0);
-    write_grid_field(f, sim, "grid_nutrients", 1);
-    write_grid_field(f, sim, "grid_detritus", 2);
-    write_grid_field(f, sim, "grid_water_algae", 3);
+    write_grid_field(f, sim, "grid_ammonia", 1);
+    write_grid_field(f, sim, "grid_nitrate", 2);
+    write_grid_field(f, sim, "grid_nitrifiers", 3);
+    write_grid_field(f, sim, "grid_detritus", 4);
+    write_grid_field(f, sim, "grid_water_algae", 5);
 
     fprintf(f, "\n[biofilm]\n");
     fprintf(f, "# %d rows x %d cols of front-glass biofilm density [0.00..1.00]\n", sim->bio_h, sim->bio_w);
@@ -141,42 +148,46 @@ bool state_save(const char *path, const Sim *sim, int64_t saved_unix_time) {
     }
 
     fprintf(f, "\n[organisms]\n");
-    fprintf(f, "# plant idx kind x height max_height energy health root_depth phase pearling variant\n");
+    fprintf(f, "# plant idx kind x height max_height energy health root_depth phase pearling variant age max_age\n");
     for (int i = 0; i < MAX_PLANTS; i++) {
         const Plant *p = &sim->plants[i];
         if (!p->active) continue;
-        fprintf(f, "plant %d %d %.2f %.2f %.2f %.4f %.4f %.2f %.3f %.3f %u\n",
+        fprintf(f, "plant %d %d %.2f %.2f %.2f %.4f %.4f %.2f %.3f %.3f %u %.1f %.1f\n",
                 i, (int)p->kind, (double)p->x, (double)p->height, (double)p->max_height,
                 (double)p->energy, (double)p->health, (double)p->root_depth,
-                (double)p->phase, (double)p->pearling, (unsigned)p->variant);
+                (double)p->phase, (double)p->pearling, (unsigned)p->variant,
+                (double)p->age, (double)p->max_age);
     }
 
-    fprintf(f, "# duckweed x vx size energy root_len phase\n");
+    fprintf(f, "# duckweed x vx size energy root_len phase age max_age\n");
     for (int i = 0; i < MAX_DUCKWEED; i++) {
         const Duckweed *d = &sim->duckweed[i];
         if (!d->active) continue;
-        fprintf(f, "duckweed %.2f %.3f %.2f %.4f %.2f %.3f\n",
+        fprintf(f, "duckweed %.2f %.3f %.2f %.4f %.2f %.3f %.1f %.1f\n",
                 (double)d->x, (double)d->vx, (double)d->size,
-                (double)d->energy, (double)d->root_len, (double)d->phase);
+                (double)d->energy, (double)d->root_len, (double)d->phase,
+                (double)d->age, (double)d->max_age);
     }
 
-    fprintf(f, "# worm x y emerge energy phase speed length\n");
+    fprintf(f, "# worm x y emerge energy phase speed length age max_age\n");
     for (int i = 0; i < MAX_WORMS; i++) {
         const Worm *w = &sim->worms[i];
         if (!w->active) continue;
-        fprintf(f, "worm %.2f %.2f %.3f %.4f %.3f %.2f %.2f\n",
+        fprintf(f, "worm %.2f %.2f %.3f %.4f %.3f %.2f %.2f %.1f %.1f\n",
                 (double)w->x, (double)w->y, (double)w->emerge, (double)w->energy,
-                (double)w->phase, (double)w->speed, (double)w->length);
+                (double)w->phase, (double)w->speed, (double)w->length,
+                (double)w->age, (double)w->max_age);
     }
 
-    fprintf(f, "# snail x y vx vy heading energy size egg_timer on_glass shell_tint\n");
+    fprintf(f, "# snail x y vx vy heading energy size egg_timer on_glass shell_tint age max_age\n");
     for (int i = 0; i < MAX_SNAILS; i++) {
         const Snail *sn = &sim->snails[i];
         if (!sn->active) continue;
-        fprintf(f, "snail %.2f %.2f %.3f %.3f %.4f %.4f %.3f %.2f %d %u\n",
+        fprintf(f, "snail %.2f %.2f %.3f %.3f %.4f %.4f %.3f %.2f %d %u %.1f %.1f\n",
                 (double)sn->x, (double)sn->y, (double)sn->vx, (double)sn->vy,
                 (double)sn->heading, (double)sn->energy, (double)sn->size,
-                (double)sn->egg_timer, sn->on_glass ? 1 : 0, (unsigned)sn->shell_tint);
+                (double)sn->egg_timer, sn->on_glass ? 1 : 0, (unsigned)sn->shell_tint,
+                (double)sn->age, (double)sn->max_age);
     }
 
     fprintf(f, "# eggs x y timer count\n");
@@ -187,41 +198,43 @@ bool state_save(const char *path, const Sim *sim, int64_t saved_unix_time) {
                 (double)e->x, (double)e->y, (double)e->timer, (unsigned)e->count);
     }
 
-    fprintf(f, "# shrimp x y vx vy energy state_timer anim_phase facing swimming tint\n");
+    fprintf(f, "# shrimp x y vx vy energy state_timer anim_phase facing swimming tint size age max_age\n");
     for (int i = 0; i < MAX_SHRIMP; i++) {
         const Shrimp *sh = &sim->shrimp[i];
         if (!sh->active) continue;
-        fprintf(f, "shrimp %.2f %.2f %.3f %.3f %.4f %.2f %.3f %d %d %u\n",
+        fprintf(f, "shrimp %.2f %.2f %.3f %.3f %.4f %.2f %.3f %d %d %u %.3f %.1f %.1f\n",
                 (double)sh->x, (double)sh->y, (double)sh->vx, (double)sh->vy,
                 (double)sh->energy, (double)sh->state_timer, (double)sh->anim_phase,
-                (int)sh->facing, sh->swimming ? 1 : 0, (unsigned)sh->tint);
+                (int)sh->facing, sh->swimming ? 1 : 0, (unsigned)sh->tint,
+                (double)sh->size, (double)sh->age, (double)sh->max_age);
     }
 
-    fprintf(f, "# micro kind x y vx vy energy hop_timer\n");
+    fprintf(f, "# micro kind x y vx vy energy hop_timer age max_age\n");
     for (int i = 0; i < MAX_MICROFAUNA; i++) {
         const Microfauna *m = &sim->microfauna[i];
         if (!m->active) continue;
-        fprintf(f, "micro %d %.2f %.2f %.3f %.3f %.4f %.3f\n",
+        fprintf(f, "micro %d %.2f %.2f %.3f %.3f %.4f %.3f %.1f %.1f\n",
                 (int)m->kind, (double)m->x, (double)m->y, (double)m->vx, (double)m->vy,
-                (double)m->energy, (double)m->hop_timer);
+                (double)m->energy, (double)m->hop_timer, (double)m->age, (double)m->max_age);
     }
 
-    fprintf(f, "# hydra x y angle length energy phase digest_flash plant_idx plant_frac\n");
+    fprintf(f, "# hydra x y angle length energy phase digest_flash plant_idx plant_frac age max_age\n");
     for (int i = 0; i < MAX_HYDRA; i++) {
         const Hydra *h = &sim->hydra[i];
         if (!h->active) continue;
-        fprintf(f, "hydra %.2f %.2f %.4f %.2f %.4f %.3f %.3f %d %.3f\n",
+        fprintf(f, "hydra %.2f %.2f %.4f %.2f %.4f %.3f %.3f %d %.3f %.1f %.1f\n",
                 (double)h->x, (double)h->y, (double)h->angle, (double)h->length,
                 (double)h->energy, (double)h->phase, (double)h->digest_flash,
-                h->plant_idx, (double)h->plant_frac);
+                h->plant_idx, (double)h->plant_frac, (double)h->age, (double)h->max_age);
     }
 
-    fprintf(f, "# bubble x y vy wobble radius\n");
+    fprintf(f, "# bubble x y vy wobble radius from_soil\n");
     for (int i = 0; i < MAX_BUBBLES; i++) {
         const Bubble *b = &sim->bubbles[i];
         if (!b->active) continue;
-        fprintf(f, "bubble %.2f %.2f %.2f %.3f %.2f\n",
-                (double)b->x, (double)b->y, (double)b->vy, (double)b->wobble, (double)b->radius);
+        fprintf(f, "bubble %.2f %.2f %.2f %.3f %.2f %d\n",
+                (double)b->x, (double)b->y, (double)b->vy, (double)b->wobble,
+                (double)b->radius, b->from_soil ? 1 : 0);
     }
 
     fprintf(f, "# mote x y vx vy alpha\n");
@@ -254,7 +267,10 @@ typedef enum {
     SEC_SUBSTRATE,
     SEC_PEBBLES,
     SEC_GRID_O2,
-    SEC_GRID_NUTR,
+    SEC_GRID_NUTR_V1,
+    SEC_GRID_NH3,
+    SEC_GRID_NO3,
+    SEC_GRID_NITRIF,
     SEC_GRID_DETR,
     SEC_GRID_ALGA,
     SEC_BIOFILM,
@@ -306,6 +322,7 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
     double sim_time = 0.0;
     float ambient_light = 0.65f;
     float season_temp = 0.5f;
+    float w_cloud = 0.15f, w_target = 0.15f, w_timer = 1200.0f, s_timer = 180.0f;
     float dorm[7] = {0};
 
     ParseSection sec = SEC_HEADER;
@@ -325,6 +342,10 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
                 tmp->sim_time = sim_time;
                 tmp->ambient_light = ambient_light;
                 tmp->season_temp = season_temp;
+                tmp->weather_cloud = w_cloud;
+                tmp->weather_target = w_target;
+                tmp->weather_timer = w_timer;
+                tmp->soil_pulse_timer = s_timer;
                 tmp->dormant_plant    = dorm[0];
                 tmp->dormant_duckweed = dorm[1];
                 tmp->dormant_worm     = dorm[2];
@@ -337,7 +358,10 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
             if (strncmp(p, "[substrate]", 11) == 0) sec = SEC_SUBSTRATE;
             else if (strncmp(p, "[pebbles]", 9) == 0) sec = SEC_PEBBLES;
             else if (strncmp(p, "[grid_o2]", 9) == 0) sec = SEC_GRID_O2;
-            else if (strncmp(p, "[grid_nutrients]", 16) == 0) sec = SEC_GRID_NUTR;
+            else if (strncmp(p, "[grid_nutrients]", 16) == 0) sec = SEC_GRID_NUTR_V1;
+            else if (strncmp(p, "[grid_ammonia]", 14) == 0) sec = SEC_GRID_NH3;
+            else if (strncmp(p, "[grid_nitrate]", 14) == 0) sec = SEC_GRID_NO3;
+            else if (strncmp(p, "[grid_nitrifiers]", 17) == 0) sec = SEC_GRID_NITRIF;
             else if (strncmp(p, "[grid_detritus]", 15) == 0) sec = SEC_GRID_DETR;
             else if (strncmp(p, "[grid_water_algae]", 18) == 0) sec = SEC_GRID_ALGA;
             else if (strncmp(p, "[biofilm]", 9) == 0) sec = SEC_BIOFILM;
@@ -350,7 +374,7 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
             unsigned long long ullv = 0;
             int w_in = 0, h_in = 0, wl_in = 0;
             if (sscanf(p, "deskarium_state %d", &version) == 1) {
-                if (version != DESKARIUM_STATE_VERSION) {
+                if (version < 1 || version > DESKARIUM_STATE_VERSION) {
                     fprintf(stderr, "deskarium: unsupported state version %d in %s\n", version, path);
                     sim_destroy(tmp);
                     free(tmp);
@@ -370,6 +394,8 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
             } else if (sscanf(p, "ambient_light %f", &ambient_light) == 1) {
                 /* parsed */
             } else if (sscanf(p, "season_temp %f", &season_temp) == 1) {
+                /* parsed */
+            } else if (sscanf(p, "weather %f %f %f %f", &w_cloud, &w_target, &w_timer, &s_timer) == 4) {
                 /* parsed */
             } else if (sscanf(p, "dormant %f %f %f %f %f %f %f",
                               &dorm[0], &dorm[1], &dorm[2], &dorm[3],
@@ -404,7 +430,8 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
                     n_pebble++;
                 }
             }
-        } else if ((sec == SEC_GRID_O2 || sec == SEC_GRID_NUTR ||
+        } else if ((sec == SEC_GRID_O2 || sec == SEC_GRID_NUTR_V1 ||
+                    sec == SEC_GRID_NH3 || sec == SEC_GRID_NO3 || sec == SEC_GRID_NITRIF ||
                     sec == SEC_GRID_DETR || sec == SEC_GRID_ALGA) &&
                    strncmp(p, "row ", 4) == 0) {
             char *cur = p + 4;
@@ -418,7 +445,14 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
                 cur = end;
                 Cell *c = &tmp->grid[gy * tmp->grid_w + gx];
                 if (sec == SEC_GRID_O2) c->o2 = v;
-                else if (sec == SEC_GRID_NUTR) c->nutrients = v;
+                else if (sec == SEC_GRID_NUTR_V1) {
+                    c->nitrate = v * 0.80f;
+                    c->ammonia = v * 0.20f;
+                    c->nitrifiers = 0.45f;
+                }
+                else if (sec == SEC_GRID_NH3) c->ammonia = v;
+                else if (sec == SEC_GRID_NO3) c->nitrate = v;
+                else if (sec == SEC_GRID_NITRIF) c->nitrifiers = v;
                 else if (sec == SEC_GRID_DETR) c->detritus = v;
                 else if (sec == SEC_GRID_ALGA) c->water_algae = v;
             }
@@ -440,11 +474,13 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
                 unsigned var = 0;
                 Plant pl;
                 memset(&pl, 0, sizeof(pl));
-                if (sscanf(p + 6, "%d %d %f %f %f %f %f %f %f %f %u",
-                           &idx, &kind, &pl.x, &pl.height, &pl.max_height,
-                           &pl.energy, &pl.health, &pl.root_depth,
-                           &pl.phase, &pl.pearling, &var) == 11 &&
-                    idx >= 0 && idx < MAX_PLANTS) {
+                pl.age = 500.0f;
+                pl.max_age = 5000.0f;
+                int n = sscanf(p + 6, "%d %d %f %f %f %f %f %f %f %f %u %f %f",
+                               &idx, &kind, &pl.x, &pl.height, &pl.max_height,
+                               &pl.energy, &pl.health, &pl.root_depth,
+                               &pl.phase, &pl.pearling, &var, &pl.age, &pl.max_age);
+                if (n >= 11 && idx >= 0 && idx < MAX_PLANTS) {
                     pl.active = true;
                     pl.kind = (kind == PLANT_STEM) ? PLANT_STEM : PLANT_VAL;
                     pl.variant = (uint8_t)var;
@@ -452,15 +488,21 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
                 }
             } else if (strncmp(p, "duckweed ", 9) == 0 && n_dw < MAX_DUCKWEED) {
                 Duckweed *d = &tmp->duckweed[n_dw];
-                if (sscanf(p + 9, "%f %f %f %f %f %f",
-                           &d->x, &d->vx, &d->size, &d->energy, &d->root_len, &d->phase) == 6) {
+                d->age = 200.0f;
+                d->max_age = 1800.0f;
+                if (sscanf(p + 9, "%f %f %f %f %f %f %f %f",
+                           &d->x, &d->vx, &d->size, &d->energy, &d->root_len, &d->phase,
+                           &d->age, &d->max_age) >= 6) {
                     d->active = true;
                     n_dw++;
                 }
             } else if (strncmp(p, "worm ", 5) == 0 && n_worm < MAX_WORMS) {
                 Worm *w = &tmp->worms[n_worm];
-                if (sscanf(p + 5, "%f %f %f %f %f %f %f",
-                           &w->x, &w->y, &w->emerge, &w->energy, &w->phase, &w->speed, &w->length) == 7) {
+                w->age = 400.0f;
+                w->max_age = 3600.0f;
+                if (sscanf(p + 5, "%f %f %f %f %f %f %f %f %f",
+                           &w->x, &w->y, &w->emerge, &w->energy, &w->phase, &w->speed, &w->length,
+                           &w->age, &w->max_age) >= 7) {
                     w->active = true;
                     n_worm++;
                 }
@@ -468,9 +510,12 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
                 Snail *sn = &tmp->snails[n_snail];
                 int og = 1;
                 unsigned tint = 0;
-                if (sscanf(p + 6, "%f %f %f %f %f %f %f %f %d %u",
+                sn->age = 500.0f;
+                sn->max_age = 4200.0f;
+                if (sscanf(p + 6, "%f %f %f %f %f %f %f %f %d %u %f %f",
                            &sn->x, &sn->y, &sn->vx, &sn->vy, &sn->heading,
-                           &sn->energy, &sn->size, &sn->egg_timer, &og, &tint) == 10) {
+                           &sn->energy, &sn->size, &sn->egg_timer, &og, &tint,
+                           &sn->age, &sn->max_age) >= 10) {
                     sn->active = true;
                     sn->on_glass = (og != 0);
                     sn->shell_tint = (uint8_t)tint;
@@ -488,9 +533,13 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
                 Shrimp *sh = &tmp->shrimp[n_shrimp];
                 int fac = 1, swm = 0;
                 unsigned tint = 0;
-                if (sscanf(p + 7, "%f %f %f %f %f %f %f %d %d %u",
+                sh->size = 0.95f;
+                sh->age = 600.0f;
+                sh->max_age = 5000.0f;
+                if (sscanf(p + 7, "%f %f %f %f %f %f %f %d %d %u %f %f %f",
                            &sh->x, &sh->y, &sh->vx, &sh->vy, &sh->energy,
-                           &sh->state_timer, &sh->anim_phase, &fac, &swm, &tint) == 10) {
+                           &sh->state_timer, &sh->anim_phase, &fac, &swm, &tint,
+                           &sh->size, &sh->age, &sh->max_age) >= 10) {
                     sh->active = true;
                     sh->facing = (fac < 0) ? -1 : 1;
                     sh->swimming = (swm != 0);
@@ -500,25 +549,33 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
             } else if (strncmp(p, "micro ", 6) == 0 && n_micro < MAX_MICROFAUNA) {
                 Microfauna *m = &tmp->microfauna[n_micro];
                 int k = 0;
-                if (sscanf(p + 6, "%d %f %f %f %f %f %f",
-                           &k, &m->x, &m->y, &m->vx, &m->vy, &m->energy, &m->hop_timer) == 7) {
+                m->age = 150.0f;
+                m->max_age = 1200.0f;
+                if (sscanf(p + 6, "%d %f %f %f %f %f %f %f %f",
+                           &k, &m->x, &m->y, &m->vx, &m->vy, &m->energy, &m->hop_timer,
+                           &m->age, &m->max_age) >= 7) {
                     m->active = true;
                     m->kind = (k == MICRO_COPEPOD) ? MICRO_COPEPOD : MICRO_OSTRACOD;
                     n_micro++;
                 }
             } else if (strncmp(p, "hydra ", 6) == 0 && n_hydra < MAX_HYDRA) {
                 Hydra *h = &tmp->hydra[n_hydra];
-                if (sscanf(p + 6, "%f %f %f %f %f %f %f %d %f",
+                h->age = 350.0f;
+                h->max_age = 3000.0f;
+                if (sscanf(p + 6, "%f %f %f %f %f %f %f %d %f %f %f",
                            &h->x, &h->y, &h->angle, &h->length, &h->energy,
-                           &h->phase, &h->digest_flash, &h->plant_idx, &h->plant_frac) == 9) {
+                           &h->phase, &h->digest_flash, &h->plant_idx, &h->plant_frac,
+                           &h->age, &h->max_age) >= 9) {
                     h->active = true;
                     n_hydra++;
                 }
             } else if (strncmp(p, "bubble ", 7) == 0 && n_bubble < MAX_BUBBLES) {
                 Bubble *b = &tmp->bubbles[n_bubble];
-                if (sscanf(p + 7, "%f %f %f %f %f",
-                           &b->x, &b->y, &b->vy, &b->wobble, &b->radius) == 5) {
+                int fs = 0;
+                if (sscanf(p + 7, "%f %f %f %f %f %d",
+                           &b->x, &b->y, &b->vy, &b->wobble, &b->radius, &fs) >= 5) {
                     b->active = true;
+                    b->from_soil = (fs != 0);
                     n_bubble++;
                 }
             } else if (strncmp(p, "mote ", 5) == 0 && n_mote < MAX_MOTES) {
@@ -534,7 +591,7 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
 
     fclose(f);
 
-    if (version != DESKARIUM_STATE_VERSION || !fields_ready || sub_cols_loaded < tmp->width) {
+    if (version < 1 || version > DESKARIUM_STATE_VERSION || !fields_ready || sub_cols_loaded < tmp->width) {
         fprintf(stderr, "deskarium: invalid or truncated state file %s\n", path);
         sim_destroy(tmp);
         free(tmp);
@@ -591,13 +648,13 @@ double state_catchup(Sim *sim, float latitude_deg, float solar_blend,
     LightController lc;
     light_init(&lc, latitude_deg, solar_blend);
     light_set_clock(&lc, doy, hour);
-    light_update(&lc, &off_bs, 0.0, 0.0f);
+    light_update(&lc, &off_bs, 0.0, 0.0f, sim->weather_cloud);
 
     double rem = elapsed;
     while (rem > 0.0) {
         double chunk = (rem > 60.0) ? 60.0 : rem;
         rem -= chunk;
-        light_update(&lc, &off_bs, chunk, 0.0f);
+        light_update(&lc, &off_bs, chunk, 0.0f, sim->weather_cloud);
         sim_step_coarse(sim, (float)chunk, lc.state.ambient_light, lc.state.season_temp, 2.0f);
     }
 

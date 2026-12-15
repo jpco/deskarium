@@ -16,16 +16,16 @@
 #define GRID_CELL 8
 #define BIO_CELL  4
 
-/* Hard upper bounds on organisms (dynamic carrying capacities scale with tank size) */
-#define MAX_PLANTS     96
-#define MAX_DUCKWEED   128
-#define MAX_WORMS      72
-#define MAX_SNAILS     48
-#define MAX_EGGS       32
-#define MAX_SHRIMP     36
-#define MAX_MICROFAUNA 180
-#define MAX_HYDRA      28
-#define MAX_BUBBLES    144
+/* Hard upper array limits (loosened so food, shading, predation, and senescence drive dynamics) */
+#define MAX_PLANTS     128
+#define MAX_DUCKWEED   160
+#define MAX_WORMS      96
+#define MAX_SNAILS     64
+#define MAX_EGGS       40
+#define MAX_SHRIMP     48
+#define MAX_MICROFAUNA 240
+#define MAX_HYDRA      40
+#define MAX_BUBBLES    160
 #define MAX_MOTES      96
 #define MAX_PEBBLES    96
 
@@ -41,7 +41,9 @@ typedef struct {
     float height;      /* Current height above substrate in px */
     float max_height;  /* Species/individual cap */
     float energy;      /* [0, 1] */
-    float health;      /* [0, 1] */
+    float health;      /* [0, 1] drops during senescence / starvation */
+    float age;         /* Simulated seconds lived */
+    float max_age;     /* Natural lifespan before senescence collapse */
     float root_depth;  /* Visible root extent into substrate */
     float phase;       /* Sway offset */
     float pearling;    /* Accumulator for O2 bubble release */
@@ -54,6 +56,8 @@ typedef struct {
     float vx;
     float size;        /* [1.0, 3.0] frond cluster radius */
     float energy;      /* [0, 1] */
+    float age;
+    float max_age;
     float root_len;
     float phase;
 } Duckweed;
@@ -64,6 +68,8 @@ typedef struct {
     float y;           /* Anchor inside substrate */
     float emerge;      /* [0, 1] how far tail pokes into water (higher in low O2) */
     float energy;      /* [0, 1] */
+    float age;
+    float max_age;
     float phase;
     float speed;
     float length;
@@ -77,7 +83,9 @@ typedef struct {
     float vy;
     float heading;
     float energy;      /* [0, 1] */
-    float size;        /* [0.6, 1.35] grows with age/food */
+    float size;        /* [0.50, 1.35] hatches small, grows with age/food */
+    float age;
+    float max_age;
     float egg_timer;
     bool on_glass;     /* True = visibly crawling on front glass pane */
     uint8_t shell_tint;
@@ -98,6 +106,9 @@ typedef struct {
     float vx;
     float vy;
     float energy;      /* [0, 1] */
+    float size;        /* [0.60, 1.05] juvenile -> adult */
+    float age;
+    float max_age;
     float state_timer;
     float anim_phase;
     int8_t facing;     /* -1 left, +1 right */
@@ -118,6 +129,8 @@ typedef struct {
     float vx;
     float vy;
     float energy;      /* [0, 1] */
+    float age;
+    float max_age;
     float hop_timer;
 } Microfauna;
 
@@ -128,6 +141,8 @@ typedef struct {
     float angle;       /* Orientation from anchor point */
     float length;      /* Polyp body length [4, 9] */
     float energy;      /* [0, 1] */
+    float age;
+    float max_age;
     float phase;
     float digest_flash;/* Visual pulse after catching prey */
     int plant_idx;     /* >=0 if anchored on a plant stem, -1 if on glass */
@@ -141,6 +156,7 @@ typedef struct {
     float vy;
     float wobble;
     float radius;
+    bool from_soil;    /* True for deep-substrate gas bubble vs plant O2 pearling */
 } Bubble;
 
 typedef struct {
@@ -163,14 +179,17 @@ typedef struct {
 typedef struct {
     float light;       /* Local light reaching cell [0, 1] */
     float o2;          /* Dissolved oxygen [0, 1.4], ~0.8 healthy */
-    float nutrients;   /* Mineralized dissolved N/P [0, 1.5] */
+    float ammonia;     /* NH3/NH4+ from mineralization & waste [0, 1.5] */
+    float nitrate;     /* NO3- from aerobic nitrification [0, 1.5] */
+    float nitrifiers;  /* Slow-adapting nitrifying bacteria pool [0.08, 1.0] */
     float detritus;    /* Unmineralized organic matter [0, 2.0] */
     float water_algae; /* Suspended microalgae density [0, 1.0] */
 } Cell;
 
 typedef struct {
     float avg_o2;
-    float avg_nutrients;
+    float avg_ammonia;
+    float avg_nitrate;
     float avg_detritus;
     float avg_water_algae;
     float avg_biofilm;
@@ -191,6 +210,12 @@ typedef struct {
     double sim_time;       /* Total simulated seconds */
     float ambient_light;   /* Current surface light [0, 1] */
     float season_temp;     /* Lagged seasonal warmth [0=winter, 1=summer] */
+
+    /* Slow stochastic weather (cloudiness) & deep soil turnover */
+    float weather_cloud;   /* Current cloud cover [0.0 = clear, 0.72 = heavy overcast] */
+    float weather_target;  /* Target cloudiness for slow drift */
+    float weather_timer;   /* Seconds until picking a new weather regime */
+    float soil_pulse_timer;/* Countdown to next localized substrate nutrient/gas release */
 
     /* Dynamic tank geometry */
     int width;
@@ -222,7 +247,7 @@ typedef struct {
     Mote motes[MAX_MOTES];
     Pebble pebbles[MAX_PEBBLES];
 
-    /* Dormant resting-stage recovery timers (seconds) */
+    /* Dormant resting-stage emergency recovery timers (seconds) */
     float dormant_plant;
     float dormant_duckweed;
     float dormant_worm;

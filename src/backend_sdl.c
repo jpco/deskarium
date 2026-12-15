@@ -184,7 +184,7 @@ int run_sdl_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, const A
 
         brightness_update(bs, dt_real);
         double dt_sim = opt.paused ? 0.0 : (dt_real * (double)opt.sim_speed);
-        light_update(lc, bs, dt_sim, opt.paused ? 0.0f : opt.sim_speed);
+        light_update(lc, bs, dt_sim, opt.paused ? 0.0f : opt.sim_speed, sim->weather_cloud);
         if (!opt.paused) {
             sim_step(sim, (float)dt_sim, lc->state.ambient_light, lc->state.season_temp);
         }
