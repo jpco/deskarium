@@ -255,7 +255,7 @@ static int spawn_snail(Sim *s, float x, float y, float size, float energy, float
             sn->active = true;
             sn->x = clampf(x, 6.0f, (float)s->width - 6.0f);
             float sy = sim_substrate_y_at(s, sn->x);
-            sn->y = clampf(y, (float)s->waterline_y + 4.0f, sy + 1.0f);
+            sn->y = clampf(y, (float)s->waterline_y + 4.0f, sy - 2.0f);
             sn->heading = rng_range(s, 0.0f, (float)(2.0 * M_PI));
             sn->vx = cosf(sn->heading) * 1.0f;
             sn->vy = sinf(sn->heading) * 1.0f;
@@ -279,7 +279,7 @@ static int spawn_eggs(Sim *s, float x, float y) {
             EggClutch *e = &s->eggs[i];
             e->active = true;
             e->x = clampf(x, 6.0f, (float)s->width - 6.0f);
-            e->y = clampf(y, (float)s->waterline_y + 6.0f, sim_substrate_y_at(s, e->x) - 4.0f);
+            e->y = clampf(y, (float)s->waterline_y + 6.0f, sim_substrate_y_at(s, e->x) - 6.0f);
             e->timer = rng_range(s, 140.0f, 240.0f);
             e->count = (uint8_t)(1 + (rng_u64(s) % 3U));
             return i;
@@ -1040,12 +1040,14 @@ static void step_environment(Sim *s, float dt) {
         int gy = px_to_gy(s, y);
         for (int bx = 0; bx < s->bio_w; bx++) {
             float x = (bx + 0.5f) * BIO_CELL;
-            if (y > sim_substrate_y_at(s, x) + 1.0f) {
+            if (y > sim_substrate_y_at(s, x) - 0.5f) {
                 s->biofilm[bio_idx(s, bx, by)] = 0.0f;
                 continue;
             }
             int gx = px_to_gx(s, x);
-            Cell *c = &s->grid[grid_idx(s, gx, gy)];
+            int gy_w = gy;
+            while (gy_w > 0 && cell_is_substrate(s, gx, gy_w)) gy_w--;
+            Cell *c = &s->grid[grid_idx(s, gx, gy_w)];
             float *bf = &s->biofilm[bio_idx(s, bx, by)];
 
             float eff_n = 1.55f * c->ammonia + 0.85f * c->nitrate;
@@ -1412,15 +1414,18 @@ static void step_snails(Sim *s, float dt) {
             }
         }
 
-        /* Enter low-metabolism estivation (sealed shell) under toxic water or genuine local famine */
+        /* Enter estivation (sealed shell) on genuine local famine, OR if even upper water is toxic.
+         * In deep bottom pockets of low O2 / high NH3, snails instead climb upward to escape! */
+        bool bad_water = (c->ammonia > 0.42f || c->o2 < 0.22f);
+        bool near_surface = (sn->y <= (float)s->waterline_y + 18.0f);
         if (!sn->estivating) {
-            if (c->ammonia > 0.48f || c->o2 < 0.20f || (sn->energy < 0.16f && near_bf < 0.035f)) {
+            if ((bad_water && near_surface) || (sn->energy < 0.16f && near_bf < 0.035f)) {
                 sn->estivating = true;
                 sn->vx = 0.0f;
                 sn->vy = 0.0f;
             }
         } else {
-            if (c->o2 > 0.30f && c->ammonia < 0.36f && (near_bf > 0.095f || sn->energy > 0.28f)) {
+            if (c->o2 > 0.30f && c->ammonia < 0.34f && (near_bf > 0.095f || sn->energy > 0.28f)) {
                 sn->estivating = false;
             }
         }
@@ -1442,17 +1447,37 @@ static void step_snails(Sim *s, float dt) {
         float steer_x = cosf(sn->heading);
         float steer_y = sinf(sn->heading);
 
-        for (int k = 0; k < 5; k++) {
-            float ang = sn->heading + (k - 2) * 0.55f;
-            float sx = sn->x + cosf(ang) * 8.0f;
-            float sy = sn->y + sinf(ang) * 8.0f;
-            if (sx < 1.0f || sx > (float)s->width - 1.0f) continue;
-            if (sy < (float)s->waterline_y + 2.0f || sy > sim_substrate_y_at(s, sx) - 1.0f) continue;
-            float v = s->biofilm[bio_idx(s, px_to_bx(s, sx), px_to_by(s, sy))];
-            if (v > best_val + 0.015f) {
-                best_val = v;
-                steer_x = cosf(ang);
-                steer_y = sinf(ang);
+        /* Real aquarium snail oxy-/chemotaxis: climb upward out of low-O2 or ammonia-rich bottom water */
+        if (c->ammonia > 0.24f || c->o2 < 0.32f) {
+            steer_x *= 0.25f;
+            steer_y = -2.2f;
+        } else {
+            for (int k = 0; k < 5; k++) {
+                float ang = sn->heading + (k - 2) * 0.55f;
+                float sx = sn->x + cosf(ang) * 8.0f;
+                float sy = sn->y + sinf(ang) * 8.0f;
+                if (sx < 1.0f || sx > (float)s->width - 1.0f) continue;
+                if (sy < (float)s->waterline_y + 2.0f || sy > sim_substrate_y_at(s, sx) - 2.0f) continue;
+                float v = s->biofilm[bio_idx(s, px_to_bx(s, sx), px_to_by(s, sy))];
+                if (v > best_val + 0.015f) {
+                    best_val = v;
+                    steer_x = cosf(ang);
+                    steer_y = sinf(ang);
+                }
+            }
+        }
+
+        /* Gentle short-range repulsion keeps snails spread across the pane instead of piling up */
+        for (int j = 0; j < MAX_SNAILS; j++) {
+            if (j == i || !s->snails[j].active) continue;
+            float dx = sn->x - s->snails[j].x;
+            float dy = sn->y - s->snails[j].y;
+            float d2 = dx * dx + dy * dy;
+            if (d2 > 0.01f && d2 < 64.0f) {
+                float d = sqrtf(d2);
+                float push = (8.0f - d) * 0.14f;
+                steer_x += (dx / d) * push;
+                steer_y += (dy / d) * push;
             }
         }
 
@@ -1461,6 +1486,8 @@ static void step_snails(Sim *s, float dt) {
         while (dh > (float)M_PI) dh -= (float)(2.0 * M_PI);
         while (dh < -(float)M_PI) dh += (float)(2.0 * M_PI);
         sn->heading += dh * clampf(1.4f * dt, 0.0f, 1.0f);
+        while (sn->heading > (float)M_PI) sn->heading -= (float)(2.0 * M_PI);
+        while (sn->heading < -(float)M_PI) sn->heading += (float)(2.0 * M_PI);
 
         float speed = (1.3f + 0.8f * sn->energy) * (c->o2 < 0.25f ? 0.5f : 1.0f);
         sn->vx = cosf(sn->heading) * speed;
@@ -1472,8 +1499,8 @@ static void step_snails(Sim *s, float dt) {
         float sub_y = sim_substrate_y_at(s, sn->x);
         if (sn->x < 1.5f) { sn->x = 1.5f; sn->heading = rng_range(s, -1.0f, 1.0f); }
         if (sn->x > (float)s->width - 1.5f) { sn->x = (float)s->width - 1.5f; sn->heading = (float)M_PI + rng_range(s, -1.0f, 1.0f); }
-        if (sn->y < (float)s->waterline_y + 2.0f) { sn->y = (float)s->waterline_y + 2.0f; sn->heading = rng_range(s, 0.3f, 2.8f); }
-        if (sn->y > sub_y + 1.0f) { sn->y = sub_y + 1.0f; sn->heading = -rng_range(s, 0.3f, 2.8f); }
+        if (sn->y < (float)s->waterline_y + 2.0f) { sn->y = (float)s->waterline_y + 2.0f; sn->heading = rng_range(s, 0.45f, 2.65f); }
+        if (sn->y > sub_y - 2.0f) { sn->y = sub_y - 2.0f; sn->heading = -rng_range(s, 0.45f, 2.65f); }
 
         /* Graze biofilm right under foot (clear trail!) */
         bx = px_to_bx(s, sn->x);
@@ -1481,12 +1508,6 @@ static void step_snails(Sim *s, float dt) {
         float *center_bf = &s->biofilm[bio_idx(s, bx, by)];
         float grazed = fminf(*center_bf, 0.18f * dt);
         *center_bf -= grazed;
-
-        if (sn->y >= sub_y - 4.0f && c->detritus > 0.02f) {
-            float dtake = fminf(c->detritus, 0.007f * dt);
-            c->detritus -= dtake;
-            grazed += dtake * 0.45f;
-        }
 
         sn->size = clampf(sn->size + (0.00045f + 0.00065f * sn->energy) * dt, 0.50f, 1.32f);
         float nh3_stress = (c->ammonia > 0.35f) ? (c->ammonia - 0.35f) * 0.012f : 0.0f;
