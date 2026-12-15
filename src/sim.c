@@ -265,6 +265,7 @@ static int spawn_snail(Sim *s, float x, float y, float size, float energy, float
             sn->age = clampf(init_age_frac, 0.0f, 0.7f) * sn->max_age;
             sn->egg_timer = rng_range(s, 45.0f, 110.0f);
             sn->on_glass = true;
+            sn->estivating = false;
             sn->shell_tint = (uint8_t)(rng_u64(s) % 3U);
             return i;
         }
@@ -280,7 +281,7 @@ static int spawn_eggs(Sim *s, float x, float y) {
             e->x = clampf(x, 6.0f, (float)s->width - 6.0f);
             e->y = clampf(y, (float)s->waterline_y + 6.0f, sim_substrate_y_at(s, e->x) - 4.0f);
             e->timer = rng_range(s, 140.0f, 240.0f);
-            e->count = (uint8_t)(2 + (rng_u64(s) % 3U));
+            e->count = (uint8_t)(1 + (rng_u64(s) % 3U));
             return i;
         }
     }
@@ -303,8 +304,10 @@ static int spawn_shrimp(Sim *s, float x, float y, float size, float energy, floa
             sh->age = clampf(init_age_frac, 0.0f, 0.7f) * sh->max_age;
             sh->state_timer = rng_range(s, 2.0f, 8.0f);
             sh->anim_phase = rng_range(s, 0.0f, 6.28f);
+            sh->berried_timer = 0.0f;
             sh->facing = (rng_f(s) < 0.5f) ? -1 : 1;
             sh->swimming = (rng_f(s) < 0.35f);
+            sh->hiding = false;
             sh->tint = (uint8_t)(rng_u64(s) % 3U);
             return i;
         }
@@ -370,6 +373,34 @@ static void spawn_bubble(Sim *s, float x, float y, float radius, bool from_soil)
             return;
         }
     }
+}
+
+/* Deposit a physical resting stage (rhizome, turion, cocoon, ephippium, or cyst).
+ * Enforces a fair per-kind share of the 200-slot propagule pool purely for memory fairness. */
+static int spawn_propagule(Sim *s, PropaguleKind kind, float x, float y,
+                           float min_dormancy, float max_age) {
+    int same_kind = 0;
+    int free_idx = -1;
+    for (int i = 0; i < MAX_PROPAGULES; i++) {
+        if (s->propagules[i].active) {
+            if (s->propagules[i].kind == kind) same_kind++;
+        } else if (free_idx < 0) {
+            free_idx = i;
+        }
+    }
+    if (free_idx < 0 || same_kind >= 36) return -1;
+
+    Propagule *pr = &s->propagules[free_idx];
+    pr->active = true;
+    pr->kind = kind;
+    pr->x = clampf(x, 8.0f, (float)s->width - 8.0f);
+    pr->y = clampf(y, (float)s->waterline_y + 2.0f, (float)s->height - 3.0f);
+    pr->vy = (y < sim_substrate_y_at(s, pr->x)) ? rng_range(s, 5.5f, 9.5f) : 0.0f;
+    pr->age = 0.0f;
+    pr->max_age = max_age;
+    pr->min_dormancy = min_dormancy;
+    pr->rising = false;
+    return free_idx;
 }
 
 void sim_init_sized(Sim *s, int width, int height, uint64_t seed) {
@@ -537,6 +568,44 @@ void sim_init_sized(Sim *s, int width, int height, uint64_t seed) {
         s->motes[i].vx = rng_range(s, -0.8f, 0.8f);
         s->motes[i].vy = rng_range(s, -0.2f, 0.5f);
         s->motes[i].alpha = rng_range(s, 0.2f, 0.65f);
+    }
+
+    /* Initial finite "pond-mud" resting seed bank baked into fresh substrate */
+    int n_rhiz = scaled_cap(6, wscale, 16);
+    for (int i = 0; i < n_rhiz; i++) {
+        float px = rng_range(s, 14.0f, (float)s->width - 14.0f);
+        float sy = sim_substrate_y_at(s, px);
+        spawn_propagule(s, (i % 2 == 0) ? PROP_RHIZOME_VAL : PROP_RHIZOME_STEM,
+                        px, sy + rng_range(s, 2.0f, 6.0f),
+                        rng_range(s, 120.0f, 360.0f), rng_range(s, 18000.0f, 45000.0f));
+    }
+    int n_tur = scaled_cap(6, wscale, 16);
+    for (int i = 0; i < n_tur; i++) {
+        float px = rng_range(s, 16.0f, (float)s->width - 16.0f);
+        float sy = sim_substrate_y_at(s, px);
+        spawn_propagule(s, PROP_TURION, px, sy + rng_range(s, 0.0f, 2.5f),
+                        rng_range(s, 180.0f, 600.0f), rng_range(s, 16000.0f, 42000.0f));
+    }
+    int n_coc = scaled_cap(5, wscale, 14);
+    for (int i = 0; i < n_coc; i++) {
+        float px = rng_range(s, 14.0f, (float)s->width - 14.0f);
+        float sy = sim_substrate_y_at(s, px);
+        spawn_propagule(s, PROP_WORM_COCOON, px, sy + rng_range(s, 3.0f, 9.0f),
+                        rng_range(s, 120.0f, 400.0f), rng_range(s, 16000.0f, 40000.0f));
+    }
+    int n_eph = scaled_cap(8, ascale, 20);
+    for (int i = 0; i < n_eph; i++) {
+        float px = rng_range(s, 12.0f, (float)s->width - 12.0f);
+        float sy = sim_substrate_y_at(s, px);
+        spawn_propagule(s, PROP_EPHIPPIUM, px, sy + rng_range(s, 0.0f, 3.0f),
+                        rng_range(s, 90.0f, 320.0f), rng_range(s, 14000.0f, 36000.0f));
+    }
+    int n_cys = scaled_cap(3, ascale, 10);
+    for (int i = 0; i < n_cys; i++) {
+        float px = rng_range(s, 18.0f, (float)s->width - 18.0f);
+        float sy = sim_substrate_y_at(s, px);
+        spawn_propagule(s, PROP_HYDRA_CYST, px, sy + rng_range(s, 0.0f, 2.5f),
+                        rng_range(s, 180.0f, 540.0f), rng_range(s, 18000.0f, 44000.0f));
     }
 }
 
@@ -757,6 +826,21 @@ bool sim_resize(Sim *s, int new_w, int new_h) {
         m->x = clampf(m->x * sx, 3.0f, (float)new_w - 3.0f);
         REMAP_WATER_Y(ox, m->y, m->x);
     }
+    for (int i = 0; i < MAX_PROPAGULES; i++) {
+        Propagule *pr = &s->propagules[i];
+        if (!pr->active) continue;
+        float ox = pr->x;
+        float osub = OLD_SUB_AT(ox);
+        pr->x = clampf(pr->x * sx, 8.0f, (float)new_w - 8.0f);
+        float nsub = sim_substrate_y_at(s, pr->x);
+        if (pr->y < osub) {
+            REMAP_WATER_Y(ox, pr->y, pr->x);
+        } else {
+            float dfrac = (pr->y - osub) / fmaxf(6.0f, (float)old_h - osub);
+            pr->y = clampf(nsub + clampf(dfrac, 0.0f, 0.85f) * fmaxf(6.0f, (float)new_h - nsub),
+                           nsub, (float)new_h - 3.0f);
+        }
+    }
 
     #undef OLD_SUB_AT
     #undef REMAP_WATER_Y
@@ -790,7 +874,7 @@ static void step_environment(Sim *s, float dt) {
     /* Occasional deep Walstad soil pocket upwelling + rising anaerobic gas bubble */
     s->soil_pulse_timer -= dt;
     if (s->soil_pulse_timer <= 0.0f) {
-        s->soil_pulse_timer = rng_range(s, 140.0f, 380.0f);
+        s->soil_pulse_timer = rng_range(s, 220.0f, 480.0f);
         float px = rng_range(s, 16.0f, (float)s->width - 16.0f);
         float sy = sim_substrate_y_at(s, px);
         int gx = px_to_gx(s, px);
@@ -798,9 +882,9 @@ static void step_environment(Sim *s, float dt) {
         int gy_wat = px_to_gy(s, sy - 4.0f);
         Cell *c_sub = &s->grid[grid_idx(s, gx, gy_sub)];
         Cell *c_wat = &s->grid[grid_idx(s, gx, gy_wat)];
-        c_sub->detritus = clampf(c_sub->detritus + rng_range(s, 0.22f, 0.45f), 0.0f, 2.0f);
-        c_sub->ammonia  = clampf(c_sub->ammonia  + rng_range(s, 0.08f, 0.18f), 0.0f, 1.5f);
-        c_wat->ammonia  = clampf(c_wat->ammonia  + rng_range(s, 0.03f, 0.08f), 0.0f, 1.5f);
+        c_sub->detritus = clampf(c_sub->detritus + rng_range(s, 0.16f, 0.32f), 0.0f, 2.0f);
+        c_sub->ammonia  = clampf(c_sub->ammonia  + rng_range(s, 0.05f, 0.12f), 0.0f, 1.5f);
+        c_wat->ammonia  = clampf(c_wat->ammonia  + rng_range(s, 0.02f, 0.05f), 0.0f, 1.5f);
         spawn_bubble(s, px, sy - 1.0f, rng_range(s, 1.1f, 1.6f), true);
     }
 
@@ -853,14 +937,14 @@ static void step_environment(Sim *s, float dt) {
 
             /* Stage 2: Aerobic nitrification (ammonia -> nitrate, lagged via nitrifiers pool) */
             float nit_o2 = clampf((c->o2 - 0.12f) / 0.50f, 0.0f, 1.0f);
-            float nit_base = is_sub ? 0.018f : 0.0075f;
+            float nit_base = is_sub ? 0.026f : 0.011f;
             float nitrified = fminf(c->ammonia, c->ammonia * nit_base * c->nitrifiers * nit_o2 * dt);
             c->ammonia -= nitrified;
             c->nitrate = clampf(c->nitrate + nitrified * 0.94f, 0.0f, 1.5f);
-            c->o2      = clampf(c->o2      - nitrified * 0.30f, 0.05f, 1.4f);
+            c->o2      = clampf(c->o2      - nitrified * 0.20f, 0.05f, 1.4f);
 
             /* Slow nitrifying bacteria growth/decay creates real cycling lag after die-offs */
-            float n_grow  = 0.0055f * c->ammonia * nit_o2 * (1.0f - c->nitrifiers) * dt;
+            float n_grow  = 0.0085f * c->ammonia * nit_o2 * (1.0f - c->nitrifiers) * dt;
             float n_decay = 0.00032f * (c->nitrifiers - 0.10f) * dt;
             c->nitrifiers = clampf(c->nitrifiers + n_grow - n_decay, 0.10f, 1.0f);
 
@@ -897,8 +981,8 @@ static void step_environment(Sim *s, float dt) {
 
     /* Diffusion & gravity settling of detritus */
     memcpy(s->grid_tmp, s->grid, (size_t)(s->grid_w * s->grid_h) * sizeof(Cell));
-    float diff_water = clampf(0.14f * dt, 0.0f, 0.20f);
-    float diff_sub   = clampf(0.03f * dt, 0.0f, 0.08f);
+    float diff_water = clampf(0.18f * dt, 0.0f, 0.24f);
+    float diff_sub   = clampf(0.025f * dt, 0.0f, 0.07f);
     float settle     = clampf(0.12f * dt, 0.0f, 0.22f);
 
     for (int gy = 0; gy < s->grid_h; gy++) {
@@ -983,16 +1067,8 @@ static void step_environment(Sim *s, float dt) {
     }
 }
 
-/* --- Sub-step: Rooted plants (with senescence & canopy shading) + drifting duckweed rafts --- */
+/* --- Sub-step: Rooted plants (with senescence & canopy shading) + monolayer duckweed rafts --- */
 static void step_plants(Sim *s, float dt) {
-    float wscale = sim_width_scale(s);
-    int plant_cap = scaled_cap(50, wscale, MAX_PLANTS);
-
-    int active_plants = 0;
-    for (int i = 0; i < MAX_PLANTS; i++) {
-        if (s->plants[i].active) active_plants++;
-    }
-
     for (int i = 0; i < MAX_PLANTS; i++) {
         Plant *p = &s->plants[i];
         if (!p->active) continue;
@@ -1090,9 +1166,8 @@ static void step_plants(Sim *s, float dt) {
             }
         }
 
-        /* Vegetative runner propagation into open sunlit gaps */
-        if (age_frac < 0.75f && p->energy > 0.80f && p->height > 24.0f &&
-            active_plants < plant_cap && rng_f(s) < 0.0045f * dt) {
+        /* Vegetative runner propagation into open sunlit gaps (regulated by physical spacing) */
+        if (age_frac < 0.75f && p->energy > 0.80f && p->height > 24.0f && rng_f(s) < 0.0045f * dt) {
             float nx = p->x + rng_range(s, -34.0f, 34.0f);
             if (nx > 12.0f && nx < (float)s->width - 12.0f) {
                 bool too_close = false;
@@ -1106,41 +1181,29 @@ static void step_plants(Sim *s, float dt) {
                     /* Occasional species switch via dormant seeds in the gap */
                     PlantKind child_kind = (rng_f(s) < 0.82f) ? p->kind
                                          : ((p->kind == PLANT_VAL) ? PLANT_STEM : PLANT_VAL);
-                    spawn_plant(s, child_kind, nx, rng_range(s, 9.0f, 15.0f), 0.55f, 0.0f);
-                    p->energy -= 0.30f;
-                    active_plants++;
+                    if (spawn_plant(s, child_kind, nx, rng_range(s, 9.0f, 15.0f), 0.55f, 0.0f) >= 0) {
+                        p->energy -= 0.30f;
+                    }
                 }
             }
         }
 
-        /* Senescence collapse or starvation returns rich localized organic pulse */
+        /* Senescence collapse or starvation returns detritus + deposits a finite buried rhizome */
         if (p->height < 4.5f || p->age >= p->max_age) {
             float biomass_ret = 0.28f + 0.38f * (p->height / fmaxf(40.0f, p->max_height));
             c_root->detritus = clampf(c_root->detritus + biomass_ret, 0.0f, 2.0f);
             c_mid->detritus  = clampf(c_mid->detritus  + biomass_ret * 0.25f, 0.0f, 2.0f);
+            if (p->age > 900.0f && rng_f(s) < 0.70f) {
+                PropaguleKind rk = (p->kind == PLANT_VAL) ? PROP_RHIZOME_VAL : PROP_RHIZOME_STEM;
+                spawn_propagule(s, rk, p->x + rng_range(s, -6.0f, 6.0f),
+                                sy + rng_range(s, 2.0f, 6.0f),
+                                rng_range(s, 140.0f, 360.0f), rng_range(s, 22000.0f, 54000.0f));
+            }
             p->active = false;
-            active_plants--;
         }
     }
 
-    /* Emergency dormant rhizome rescue only if forest nearly collapses */
-    if (active_plants < 2) {
-        s->dormant_plant += dt;
-        if (s->dormant_plant > 90.0f && s->ambient_light > 0.18f) {
-            s->dormant_plant = 0.0f;
-            spawn_plant(s, (rng_f(s) < 0.5f) ? PLANT_VAL : PLANT_STEM,
-                        rng_range(s, 16.0f, (float)s->width - 16.0f), 11.0f, 0.58f, 0.0f);
-        }
-    } else {
-        s->dormant_plant = 0.0f;
-    }
-
-    /* Floating duckweed forming drifting surface rafts with real non-overlapping spacing */
-    int dw_cap = scaled_cap(46, wscale, MAX_DUCKWEED);
-    int active_dw = 0;
-    for (int i = 0; i < MAX_DUCKWEED; i++) {
-        if (s->duckweed[i].active) active_dw++;
-    }
+    /* Floating duckweed forming physical-monolayer drifting rafts (no artificial cap) */
     int gy_surf = px_to_gy(s, (float)s->waterline_y + 3.0f);
 
     for (int i = 0; i < MAX_DUCKWEED; i++) {
@@ -1186,59 +1249,66 @@ static void step_plants(Sim *s, float dt) {
         if (d->x > (float)s->width - 5.0f) { d->x = (float)s->width - 5.0f; d->vx = -fabsf(d->vx) * 0.5f; }
 
         int gx = px_to_gx(s, d->x);
-        Cell *c = &s->grid[grid_idx(s, gx, gy_surf)];
-        /* Duckweed loves surface ammonia & nitrate; rafts tolerate gentle crowding */
-        float eff_n = 1.75f * c->ammonia + 0.95f * c->nitrate;
-        float n_fac = eff_n / (eff_n + 0.14f);
-        float l_fac = s->ambient_light / (s->ambient_light + 0.22f);
-        float crowd = 1.0f - clampf(s->surface_shade[gx] * 0.60f, 0.0f, 0.58f);
-        float photo = 0.022f * l_fac * n_fac * crowd * dt;
-        float resp  = 0.0032f * dt;
+        int gy_surf2 = clampi(gy_surf + 1, 0, s->grid_h - 1);
+        Cell *c  = &s->grid[grid_idx(s, gx, gy_surf)];
+        Cell *c2 = &s->grid[grid_idx(s, gx, gy_surf2)];
+        /* Duckweed roots dangle 4..11 px into top two water cells; overlapping fronds self-shade */
+        float nh3_avail = 0.55f * c->ammonia + 0.45f * c2->ammonia;
+        float no3_avail = 0.55f * c->nitrate + 0.45f * c2->nitrate;
+        float eff_n = 1.75f * nh3_avail + 0.95f * no3_avail;
+        float n_fac = eff_n / (eff_n + 0.065f);
+        float l_fac = s->ambient_light / (s->ambient_light + 0.20f);
+        float crowd = 1.0f - clampf(s->surface_shade[gx] * 0.92f, 0.0f, 0.86f);
+        float photo = 0.021f * l_fac * n_fac * crowd * dt;
+        float resp  = 0.0025f * dt;
 
-        float take = photo * 0.48f;
-        float t_nh3 = fminf(c->ammonia, take * 0.65f);
+        float take = photo * 0.46f;
+        float t_nh3 = fminf(c->ammonia, take * 0.45f);
         c->ammonia -= t_nh3;
-        float t_no3 = fminf(c->nitrate, take - t_nh3);
+        float t_nh3_2 = fminf(c2->ammonia, take * 0.25f);
+        c2->ammonia -= t_nh3_2;
+        float rem_take = take - (t_nh3 + t_nh3_2);
+        float t_no3 = fminf(c->nitrate, rem_take * 0.55f);
         c->nitrate -= t_no3;
-        float actual_p = (take > 1e-6f) ? photo * ((t_nh3 + t_no3) / take) : 0.0f;
+        float t_no3_2 = fminf(c2->nitrate, rem_take - t_no3);
+        c2->nitrate -= t_no3_2;
+        float actual_p = (take > 1e-6f) ? photo * ((t_nh3 + t_nh3_2 + t_no3 + t_no3_2) / take) : 0.0f;
 
         c->detritus = clampf(c->detritus + resp * 0.35f, 0.0f, 2.0f);
         d->energy = clampf(d->energy + (actual_p - resp) * 1.25f, 0.0f, 1.0f);
 
-        if (d->energy > 0.82f && active_dw < dw_cap && rng_f(s) < 0.0065f * dt) {
+        /* Bud only into open physical water surface (monolayer space check, no artificial cap) */
+        if (d->energy > 0.82f && rng_f(s) < 0.0065f * dt) {
             float side = (rng_f(s) < 0.5f) ? -1.0f : 1.0f;
-            float nx = d->x + side * (d->size + rng_range(s, 2.5f, 6.0f));
-            spawn_duckweed(s, nx, rng_range(s, 1.3f, 2.2f), 0.50f, 0.0f);
-            d->energy -= 0.36f;
-            active_dw++;
+            float nx = d->x + side * (d->size + rng_range(s, 3.0f, 7.0f));
+            if (nx > 8.0f && nx < (float)s->width - 8.0f) {
+                bool blocked = false;
+                for (int j = 0; j < MAX_DUCKWEED; j++) {
+                    if (s->duckweed[j].active && fabsf(s->duckweed[j].x - nx) < 6.5f) {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if (!blocked) {
+                    if (spawn_duckweed(s, nx, rng_range(s, 1.3f, 2.2f), 0.50f, 0.0f) >= 0) {
+                        d->energy -= 0.38f;
+                    }
+                }
+            }
         } else if (d->energy <= 0.03f || d->age >= d->max_age) {
             c->detritus = clampf(c->detritus + 0.10f, 0.0f, 2.0f);
+            /* Stressed or senescing duckweed sheds starch-dense sinking turions */
+            if (d->age > 240.0f && rng_f(s) < 0.65f) {
+                spawn_propagule(s, PROP_TURION, d->x, (float)s->waterline_y + 3.0f,
+                                rng_range(s, 180.0f, 520.0f), rng_range(s, 22000.0f, 56000.0f));
+            }
             d->active = false;
-            active_dw--;
         }
-    }
-
-    if (active_dw == 0) {
-        s->dormant_duckweed += dt;
-        if (s->dormant_duckweed > 120.0f && s->ambient_light > 0.25f) {
-            s->dormant_duckweed = 0.0f;
-            spawn_duckweed(s, rng_range(s, 12.0f, (float)s->width - 12.0f), 1.5f, 0.55f, 0.0f);
-        }
-    } else {
-        s->dormant_duckweed = 0.0f;
     }
 }
 
-/* --- Sub-step: Cleanup crew (detritus worms) --- */
+/* --- Sub-step: Cleanup crew (detritus worms — purely resource-regulated) --- */
 static void step_worms(Sim *s, float dt) {
-    float wscale = sim_width_scale(s);
-    int worm_cap = scaled_cap(44, wscale, MAX_WORMS);
-
-    int active = 0;
-    for (int i = 0; i < MAX_WORMS; i++) {
-        if (s->worms[i].active) active++;
-    }
-
     for (int i = 0; i < MAX_WORMS; i++) {
         Worm *w = &s->worms[i];
         if (!w->active) continue;
@@ -1246,10 +1316,12 @@ static void step_worms(Sim *s, float dt) {
         w->age += dt;
         int gx = px_to_gx(s, w->x);
         float sy = sim_substrate_y_at(s, w->x);
-        int gy_sub = px_to_gy(s, sy + 4.0f);
+        int gy_sub = px_to_gy(s, w->y);
+        int gy_top = px_to_gy(s, sy + 4.0f);
         int gy_wat = px_to_gy(s, sy - 4.0f);
 
         Cell *c_sub = &s->grid[grid_idx(s, gx, gy_sub)];
+        Cell *c_top = &s->grid[grid_idx(s, gx, gy_top)];
         Cell *c_wat = &s->grid[grid_idx(s, gx, gy_wat)];
 
         float best_dx = 0.0f;
@@ -1266,58 +1338,51 @@ static void step_worms(Sim *s, float dt) {
         float target_emerge = clampf(0.18f + (0.78f - c_wat->o2) * 1.1f, 0.08f, 0.95f);
         w->emerge += (target_emerge - w->emerge) * clampf(0.4f * dt, 0.0f, 1.0f);
 
-        /* Worms consume detritus proportionally to local richness and release ammonia */
-        float eat = fminf(c_sub->detritus, (0.0110f * clampf(c_sub->detritus / 0.55f, 0.0f, 1.3f)) * dt);
-        c_sub->detritus -= eat;
-        c_sub->ammonia = clampf(c_sub->ammonia + eat * 0.62f, 0.0f, 1.5f);
-        c_wat->o2      = clampf(c_wat->o2      - eat * 0.18f, 0.05f, 1.4f);
+        /* Niche-partitioned bioturbation: worms feed from the richer of burrow depth or top sediment */
+        Cell *c_feed = (c_sub->detritus >= c_top->detritus) ? c_sub : c_top;
+        float eat = fminf(c_feed->detritus, (0.0086f * (c_feed->detritus / (c_feed->detritus + 0.22f))) * dt);
+        c_feed->detritus -= eat;
+        c_top->ammonia = clampf(c_top->ammonia + eat * 0.34f, 0.0f, 1.5f);
+        c_wat->o2      = clampf(c_wat->o2      - eat * 0.14f, 0.05f, 1.4f);
 
-        float met = 0.0068f * dt;
-        w->energy = clampf(w->energy + eat * 0.85f - met, 0.0f, 1.0f);
+        float met = 0.0053f * dt;
+        w->energy = clampf(w->energy + eat * 0.88f - met, 0.0f, 1.0f);
 
-        if (w->energy > 0.85f && active < worm_cap && rng_f(s) < 0.0055f * dt) {
-            spawn_worm(s, w->x + rng_range(s, -14.0f, 14.0f), 0.45f, 0.0f);
-            w->energy -= 0.46f;
-            active++;
+        if (w->energy > 0.88f && rng_f(s) < 0.0018f * dt) {
+            if (spawn_worm(s, w->x + rng_range(s, -14.0f, 14.0f), 0.45f, 0.0f) >= 0) {
+                w->energy -= 0.54f;
+            }
+        } else if (w->energy > 0.65f && w->age > 600.0f && rng_f(s) < 0.0008f * dt) {
+            /* Mature worms deposit resistant egg cocoons into deep soil (bet-hedging dormancy) */
+            if (spawn_propagule(s, PROP_WORM_COCOON, w->x, sy + rng_range(s, 3.0f, 9.0f),
+                                rng_range(s, 400.0f, 3600.0f), rng_range(s, 24000.0f, 60000.0f)) >= 0) {
+                w->energy -= 0.16f;
+            }
         } else if (w->energy <= 0.02f || w->age >= w->max_age) {
             c_sub->detritus = clampf(c_sub->detritus + 0.10f, 0.0f, 2.0f);
+            if (w->age >= w->max_age * 0.70f && rng_f(s) < 0.45f) {
+                spawn_propagule(s, PROP_WORM_COCOON, w->x, sy + rng_range(s, 3.0f, 8.0f),
+                                rng_range(s, 400.0f, 3600.0f), rng_range(s, 24000.0f, 60000.0f));
+            }
             w->active = false;
-            active--;
         }
-    }
-
-    if (active == 0) {
-        s->dormant_worm += dt;
-        if (s->dormant_worm > 110.0f && s->stats.avg_detritus > 0.20f) {
-            s->dormant_worm = 0.0f;
-            spawn_worm(s, rng_range(s, 14.0f, (float)s->width - 14.0f), 0.55f, 0.0f);
-        }
-    } else {
-        s->dormant_worm = 0.0f;
     }
 }
 
-/* --- Sub-step: Glass-grazing snails & egg clutches --- */
+/* --- Sub-step: Glass-grazing snails (with real estivation) & egg clutches --- */
 static void step_snails(Sim *s, float dt) {
-    float ascale = sim_area_scale(s);
-    int snail_cap = scaled_cap(32, ascale, MAX_SNAILS);
-
-    int active_snails = 0;
-    for (int i = 0; i < MAX_SNAILS; i++) {
-        if (s->snails[i].active) active_snails++;
-    }
-
     for (int i = 0; i < MAX_EGGS; i++) {
         EggClutch *e = &s->eggs[i];
         if (!e->active) continue;
-        e->timer -= dt;
+        Cell *ec = &s->grid[grid_idx(s, px_to_gx(s, e->x), px_to_gy(s, e->y))];
+        /* Harsh water slows embryonic development instead of hatching into lethal conditions */
+        float dev_rate = (ec->o2 < 0.30f || ec->ammonia > 0.34f) ? 0.20f : 1.0f;
+        e->timer -= dt * dev_rate;
         if (e->timer <= 0.0f) {
-            for (int k = 0; k < (int)e->count && active_snails < snail_cap; k++) {
-                if (spawn_snail(s, e->x + rng_range(s, -4.0f, 4.0f),
-                                e->y + rng_range(s, -4.0f, 4.0f),
-                                0.52f, 0.52f, 0.0f) >= 0) {
-                    active_snails++;
-                }
+            for (int k = 0; k < (int)e->count; k++) {
+                spawn_snail(s, e->x + rng_range(s, -4.0f, 4.0f),
+                            e->y + rng_range(s, -4.0f, 4.0f),
+                            0.52f, 0.52f, 0.0f);
             }
             e->active = false;
         }
@@ -1327,14 +1392,53 @@ static void step_snails(Sim *s, float dt) {
         Snail *sn = &s->snails[i];
         if (!sn->active) continue;
 
-        sn->age += dt;
         int bx = px_to_bx(s, sn->x);
         int by = px_to_by(s, sn->y);
         int gx = px_to_gx(s, sn->x);
         int gy = px_to_gy(s, sn->y);
+        while (gy > 0 && cell_is_substrate(s, gx, gy)) gy--;
         Cell *c = &s->grid[grid_idx(s, gx, gy)];
+        float local_bf = s->biofilm[bio_idx(s, bx, by)];
 
-        float best_val = s->biofilm[bio_idx(s, bx, by)];
+        /* Check biofilm in a small 3x3 neighborhood so snails don't seal up just because
+         * the exact cell under their own radula is freshly grazed clean */
+        float near_bf = local_bf;
+        for (int dy = -1; dy <= 1; dy++) {
+            int nby = clampi(by + dy, 0, s->bio_h - 1);
+            for (int dx = -1; dx <= 1; dx++) {
+                int nbx = clampi(bx + dx, 0, s->bio_w - 1);
+                float v = s->biofilm[bio_idx(s, nbx, nby)];
+                if (v > near_bf) near_bf = v;
+            }
+        }
+
+        /* Enter low-metabolism estivation (sealed shell) under toxic water or genuine local famine */
+        if (!sn->estivating) {
+            if (c->ammonia > 0.48f || c->o2 < 0.20f || (sn->energy < 0.16f && near_bf < 0.035f)) {
+                sn->estivating = true;
+                sn->vx = 0.0f;
+                sn->vy = 0.0f;
+            }
+        } else {
+            if (c->o2 > 0.30f && c->ammonia < 0.36f && (near_bf > 0.095f || sn->energy > 0.28f)) {
+                sn->estivating = false;
+            }
+        }
+
+        if (sn->estivating) {
+            sn->age += dt * 0.14f;
+            float met = 0.00018f * dt;
+            sn->energy = clampf(sn->energy - met, 0.0f, 1.0f);
+            c->o2 = clampf(c->o2 - met * 0.20f, 0.05f, 1.4f);
+            if (sn->energy <= 0.01f || sn->age >= sn->max_age) {
+                c->detritus = clampf(c->detritus + 0.18f, 0.0f, 2.0f);
+                sn->active = false;
+            }
+            continue;
+        }
+
+        sn->age += dt;
+        float best_val = local_bf;
         float steer_x = cosf(sn->heading);
         float steer_y = sinf(sn->heading);
 
@@ -1342,8 +1446,8 @@ static void step_snails(Sim *s, float dt) {
             float ang = sn->heading + (k - 2) * 0.55f;
             float sx = sn->x + cosf(ang) * 8.0f;
             float sy = sn->y + sinf(ang) * 8.0f;
-            if (sx < 6.0f || sx > (float)s->width - 6.0f) continue;
-            if (sy < (float)s->waterline_y + 4.0f || sy > sim_substrate_y_at(s, sx) - 1.0f) continue;
+            if (sx < 1.0f || sx > (float)s->width - 1.0f) continue;
+            if (sy < (float)s->waterline_y + 2.0f || sy > sim_substrate_y_at(s, sx) - 1.0f) continue;
             float v = s->biofilm[bio_idx(s, px_to_bx(s, sx), px_to_by(s, sy))];
             if (v > best_val + 0.015f) {
                 best_val = v;
@@ -1366,16 +1470,16 @@ static void step_snails(Sim *s, float dt) {
         sn->y += sn->vy * dt;
 
         float sub_y = sim_substrate_y_at(s, sn->x);
-        if (sn->x < 6.0f) { sn->x = 6.0f; sn->heading = rng_range(s, -1.0f, 1.0f); }
-        if (sn->x > (float)s->width - 6.0f) { sn->x = (float)s->width - 6.0f; sn->heading = (float)M_PI + rng_range(s, -1.0f, 1.0f); }
-        if (sn->y < (float)s->waterline_y + 4.0f) { sn->y = (float)s->waterline_y + 4.0f; sn->heading = rng_range(s, 0.3f, 2.8f); }
+        if (sn->x < 1.5f) { sn->x = 1.5f; sn->heading = rng_range(s, -1.0f, 1.0f); }
+        if (sn->x > (float)s->width - 1.5f) { sn->x = (float)s->width - 1.5f; sn->heading = (float)M_PI + rng_range(s, -1.0f, 1.0f); }
+        if (sn->y < (float)s->waterline_y + 2.0f) { sn->y = (float)s->waterline_y + 2.0f; sn->heading = rng_range(s, 0.3f, 2.8f); }
         if (sn->y > sub_y + 1.0f) { sn->y = sub_y + 1.0f; sn->heading = -rng_range(s, 0.3f, 2.8f); }
 
         /* Graze biofilm right under foot (clear trail!) */
         bx = px_to_bx(s, sn->x);
         by = px_to_by(s, sn->y);
         float *center_bf = &s->biofilm[bio_idx(s, bx, by)];
-        float grazed = fminf(*center_bf, 0.28f * dt);
+        float grazed = fminf(*center_bf, 0.18f * dt);
         *center_bf -= grazed;
 
         if (sn->y >= sub_y - 4.0f && c->detritus > 0.02f) {
@@ -1384,62 +1488,83 @@ static void step_snails(Sim *s, float dt) {
             grazed += dtake * 0.45f;
         }
 
-        /* Grow from juvenile to adult */
-        sn->size = clampf(sn->size + (0.00055f + 0.0008f * sn->energy) * dt, 0.50f, 1.32f);
+        sn->size = clampf(sn->size + (0.00045f + 0.00065f * sn->energy) * dt, 0.50f, 1.32f);
         float nh3_stress = (c->ammonia > 0.35f) ? (c->ammonia - 0.35f) * 0.012f : 0.0f;
-        float met = (0.0072f + (c->o2 < 0.22f ? 0.004f : 0.0f) + nh3_stress) * dt;
-        sn->energy = clampf(sn->energy + grazed * 0.22f - met, 0.0f, 1.0f);
+        float met = (0.0052f + (c->o2 < 0.22f ? 0.003f : 0.0f) + nh3_stress) * dt;
+        sn->energy = clampf(sn->energy + grazed * 0.135f - met, 0.0f, 1.0f);
         c->o2       = clampf(c->o2       - met * 0.25f, 0.05f, 1.4f);
         c->ammonia  = clampf(c->ammonia  + grazed * 0.08f, 0.0f, 1.5f);
         c->detritus = clampf(c->detritus + grazed * 0.20f, 0.0f, 2.0f);
 
         sn->egg_timer -= dt;
-        if (sn->energy > 0.84f && sn->size > 0.92f && sn->egg_timer <= 0.0f &&
-            active_snails < snail_cap && c->ammonia < 0.32f) {
-            spawn_eggs(s, sn->x, sn->y);
-            sn->energy -= 0.46f;
-            sn->egg_timer = rng_range(s, 140.0f, 240.0f);
+        if (sn->energy > 0.86f && sn->size > 0.96f && sn->egg_timer <= 0.0f && c->ammonia < 0.32f) {
+            if (spawn_eggs(s, sn->x, sn->y) >= 0) {
+                sn->energy -= 0.52f;
+                sn->egg_timer = rng_range(s, 320.0f, 500.0f);
+            }
         }
 
         if (sn->energy <= 0.02f || sn->age >= sn->max_age) {
             c->detritus = clampf(c->detritus + 0.18f, 0.0f, 2.0f);
             sn->active = false;
-            active_snails--;
         }
-    }
-
-    if (active_snails == 0) {
-        s->dormant_snail += dt;
-        if (s->dormant_snail > 120.0f && s->stats.avg_biofilm > 0.12f) {
-            s->dormant_snail = 0.0f;
-            float sx = rng_range(s, 14.0f, (float)s->width - 14.0f);
-            spawn_snail(s, sx, sim_substrate_y_at(s, sx) - 10.0f, 0.56f, 0.62f, 0.0f);
-        }
-    } else {
-        s->dormant_snail = 0.0f;
     }
 }
 
-/* --- Sub-step: Dwarf shrimp scavengers (sensitive to ammonia & hypoxia) --- */
+/* --- Sub-step: Dwarf shrimp (with plant-cover hiding refuge & berried egg clutches) --- */
 static void step_shrimp(Sim *s, float dt) {
-    float ascale = sim_area_scale(s);
-    int shrimp_cap = scaled_cap(24, ascale, MAX_SHRIMP);
-
-    int active = 0;
-    for (int i = 0; i < MAX_SHRIMP; i++) {
-        if (s->shrimp[i].active) active++;
-    }
-
     for (int i = 0; i < MAX_SHRIMP; i++) {
         Shrimp *sh = &s->shrimp[i];
         if (!sh->active) continue;
+
+        float sy = sim_substrate_y_at(s, sh->x);
+        int gx = px_to_gx(s, sh->x);
+        int gy = px_to_gy(s, sh->y);
+        while (gy > 0 && cell_is_substrate(s, gx, gy)) gy--;
+        int gy_sub = px_to_gy(s, sy + 4.0f);
+        Cell *c = &s->grid[grid_idx(s, gx, gy)];
+        Cell *c_sub = &s->grid[grid_idx(s, gx, gy_sub)];
+
+        /* Behavioral refuge: hunker down motionless in plant cover during true water stress */
+        if (!sh->hiding) {
+            if (c->ammonia > 0.34f || c->o2 < 0.20f || (sh->energy < 0.14f && c_sub->detritus < 0.07f)) {
+                sh->hiding = true;
+                sh->swimming = false;
+                sh->vx = 0.0f;
+                sh->vy = 0.0f;
+            }
+        } else {
+            if (c->ammonia < 0.26f && c->o2 > 0.28f && (c_sub->detritus > 0.11f || sh->energy > 0.22f)) {
+                sh->hiding = false;
+            }
+        }
+
+        if (sh->hiding) {
+            sh->age += dt * 0.40f;
+            sh->anim_phase += dt * 1.2f;
+            /* Settle low near substrate or nearest stem cover */
+            float target_y = sy - 3.0f;
+            sh->y += (target_y - sh->y) * clampf(1.5f * dt, 0.0f, 1.0f);
+            float nh3_stress = (c->ammonia > 0.30f) ? (c->ammonia - 0.30f) * 0.008f : 0.0f;
+            float met = (0.00095f + (c->o2 < 0.24f ? 0.002f : 0.0f) + nh3_stress) * dt;
+            /* Gentle incidental grazing of nearby detritus/biofilm while sheltered */
+            float nibble = fminf(c_sub->detritus, 0.0035f * dt);
+            c_sub->detritus -= nibble;
+            sh->energy = clampf(sh->energy + nibble * 1.4f - met, 0.0f, 1.0f);
+            c->o2 = clampf(c->o2 - met * 0.25f, 0.05f, 1.4f);
+
+            if (sh->energy <= 0.01f || sh->age >= sh->max_age) {
+                c->detritus = clampf(c->detritus + 0.18f, 0.0f, 2.0f);
+                sh->active = false;
+            }
+            continue;
+        }
 
         sh->age += dt;
         sh->size = clampf(sh->size + 0.00035f * dt, 0.58f, 1.05f);
         sh->anim_phase += dt * (sh->swimming ? 12.0f : 4.5f);
         sh->state_timer -= dt;
 
-        float sy = sim_substrate_y_at(s, sh->x);
         if (sh->state_timer <= 0.0f) {
             sh->swimming = !sh->swimming;
             if (sh->swimming) {
@@ -1483,73 +1608,78 @@ static void step_shrimp(Sim *s, float dt) {
         if (sh->y < (float)s->waterline_y + 8.0f) { sh->y = (float)s->waterline_y + 8.0f; sh->vy = fabsf(sh->vy); }
         if (sh->y > sy - 2.0f) { sh->y = sy - 2.0f; sh->vy = -fabsf(sh->vy) * 0.5f; }
 
-        int gx = px_to_gx(s, sh->x);
-        int gy = px_to_gy(s, sh->y);
-        int gy_sub = px_to_gy(s, sy + 2.0f);
-        Cell *c = &s->grid[grid_idx(s, gx, gy)];
-        Cell *c_sub = &s->grid[grid_idx(s, gx, gy_sub)];
+        gx = px_to_gx(s, sh->x);
+        gy = px_to_gy(s, sh->y);
+        while (gy > 0 && cell_is_substrate(s, gx, gy)) gy--;
+        gy_sub = px_to_gy(s, sy + 4.0f);
+        c = &s->grid[grid_idx(s, gx, gy)];
+        c_sub = &s->grid[grid_idx(s, gx, gy_sub)];
 
         float food = 0.0f;
         if (!sh->swimming) {
-            float d1 = fminf(c->detritus, (0.012f * clampf(c->detritus / 0.20f, 0.0f, 1.2f)) * dt);
+            float d1 = fminf(c->detritus, (0.0058f * (c->detritus / (c->detritus + 0.14f))) * dt);
             c->detritus -= d1;
             food += d1;
 
             if (sh->y > sy - 10.0f) {
-                float d2 = fminf(c_sub->detritus, (0.012f * clampf(c_sub->detritus / 0.55f, 0.0f, 1.2f)) * dt);
+                float d2 = fminf(c_sub->detritus, (0.0058f * (c_sub->detritus / (c_sub->detritus + 0.16f))) * dt);
                 c_sub->detritus -= d2;
                 food += d2;
+            } else {
+                /* Perched on plant foliage: graze only real settled microalgae (conserved!) */
+                for (int p = 0; p < MAX_PLANTS; p++) {
+                    if (!s->plants[p].active) continue;
+                    if (fabsf(s->plants[p].x - sh->x) < 7.0f) {
+                        float atake = fminf(c->water_algae, 0.0050f * dt);
+                        c->water_algae -= atake;
+                        food += atake * 0.60f;
+                        break;
+                    }
+                }
             }
 
             float *bf = &s->biofilm[bio_idx(s, px_to_bx(s, sh->x), px_to_by(s, sh->y))];
-            float btake = fminf(*bf, 0.016f * dt);
+            float btake = fminf(*bf, 0.0065f * dt);
             *bf -= btake;
-            food += btake * 0.35f;
+            food += btake * 0.28f;
         }
 
-        /* Ammonia sensitivity (classic Neocaridina water-quality response) */
-        float nh3_stress = (c->ammonia > 0.28f) ? (c->ammonia - 0.28f) * 0.018f : 0.0f;
-        float met = (0.0030f + (sh->swimming ? 0.0010f : 0.0f)
-                   + (c->o2 < 0.28f ? 0.005f : 0.0f) + nh3_stress) * dt;
-        sh->energy = clampf(sh->energy + food * 1.95f - met, 0.0f, 1.0f);
+        float nh3_stress = (c->ammonia > 0.34f) ? (c->ammonia - 0.34f) * 0.015f : 0.0f;
+        float met = (0.0035f + (sh->swimming ? 0.0010f : 0.0f)
+                   + (c->o2 < 0.20f ? 0.005f : 0.0f) + nh3_stress) * dt;
+        sh->energy = clampf(sh->energy + food * 1.18f - met, 0.0f, 1.0f);
         c->o2       = clampf(c->o2       - met * 0.35f, 0.05f, 1.4f);
-        c->ammonia  = clampf(c->ammonia  + food * 0.20f, 0.0f, 1.5f);
-        c->detritus = clampf(c->detritus + food * 0.22f, 0.0f, 2.0f);
+        c->ammonia  = clampf(c->ammonia  + food * 0.22f, 0.0f, 1.5f);
+        c->detritus = clampf(c->detritus + food * 0.24f, 0.0f, 2.0f);
 
-        if (sh->energy > 0.84f && sh->size > 0.84f && c->o2 > 0.42f && c->ammonia < 0.26f &&
-            active < shrimp_cap && rng_f(s) < 0.0045f * dt) {
-            spawn_shrimp(s, sh->x + rng_range(s, -6.0f, 6.0f), sh->y - 2.0f, 0.60f, 0.54f, 0.0f);
-            sh->energy -= 0.38f;
-            active++;
-        } else if (sh->energy <= 0.02f || sh->age >= sh->max_age) {
+        /* Berried egg carriage: mature shrimp carry visible eggs before releasing shrimplets */
+        if (sh->berried_timer > 0.0f) {
+            if (c->ammonia < 0.34f && c->o2 > 0.24f) {
+                sh->berried_timer -= dt;
+                if (sh->berried_timer <= 0.0f) {
+                    sh->berried_timer = 0.0f;
+                    int brood = (sh->energy > 0.82f) ? 2 : 1;
+                    for (int k = 0; k < brood; k++) {
+                        spawn_shrimp(s, sh->x + rng_range(s, -6.0f, 6.0f),
+                                     sh->y - 2.0f, 0.60f, 0.60f, 0.0f);
+                    }
+                }
+            }
+        } else if (sh->energy > 0.84f && sh->size > 0.86f && c->o2 > 0.24f && c->ammonia < 0.32f &&
+                   rng_f(s) < 0.0024f * dt) {
+            sh->berried_timer = rng_range(s, 260.0f, 400.0f);
+            sh->energy -= 0.50f;
+        }
+
+        if (sh->energy <= 0.02f || sh->age >= sh->max_age) {
             c->detritus = clampf(c->detritus + 0.18f, 0.0f, 2.0f);
             sh->active = false;
-            active--;
         }
-    }
-
-    if (active == 0) {
-        s->dormant_shrimp += dt;
-        if (s->dormant_shrimp > 150.0f && s->stats.avg_o2 > 0.50f && s->stats.avg_ammonia < 0.20f) {
-            s->dormant_shrimp = 0.0f;
-            float sx = rng_range(s, 18.0f, (float)s->width - 18.0f);
-            spawn_shrimp(s, sx, sim_substrate_y_at(s, sx) - 8.0f, 0.62f, 0.60f, 0.0f);
-        }
-    } else {
-        s->dormant_shrimp = 0.0f;
     }
 }
 
-/* --- Sub-step: Microfauna (ostracods & copepods — boom/bust grazers) --- */
+/* --- Sub-step: Microfauna (ostracods & copepods — purely algae & predator regulated) --- */
 static void step_microfauna(Sim *s, float dt) {
-    float ascale = sim_area_scale(s);
-    int micro_cap = scaled_cap(140, ascale, MAX_MICROFAUNA);
-
-    int active = 0;
-    for (int i = 0; i < MAX_MICROFAUNA; i++) {
-        if (s->microfauna[i].active) active++;
-    }
-
     for (int i = 0; i < MAX_MICROFAUNA; i++) {
         Microfauna *m = &s->microfauna[i];
         if (!m->active) continue;
@@ -1587,52 +1717,43 @@ static void step_microfauna(Sim *s, float dt) {
         Cell *c = &s->grid[grid_idx(s, gx, gy)];
 
         /* Strongly density-dependent algae grazing drives real bloom -> swarm -> clear waves */
-        float avail_a = fmaxf(0.0f, c->water_algae - 0.008f);
-        float eat_a = fminf(avail_a, (0.095f * avail_a) * dt);
+        float avail_a = fmaxf(0.0f, c->water_algae - 0.005f);
+        float eat_a = fminf(avail_a, (0.135f * avail_a) * dt);
         c->water_algae -= eat_a;
-        float eat_d = fminf(c->detritus, (0.016f * c->detritus) * dt);
+        float eat_d = fminf(c->detritus, (0.025f * c->detritus) * dt);
         c->detritus -= eat_d;
         float food = eat_a + eat_d * 0.55f;
 
-        float met = (0.0046f + (c->o2 < 0.22f ? 0.005f : 0.0f)) * dt;
+        float met = (0.0024f + (c->o2 < 0.22f ? 0.005f : 0.0f)) * dt;
         m->energy = clampf(m->energy + food * 1.65f - met, 0.0f, 1.0f);
         c->o2       = clampf(c->o2       - met * 0.12f, 0.05f, 1.4f);
         c->ammonia  = clampf(c->ammonia  + food * 0.16f, 0.0f, 1.5f);
         c->detritus = clampf(c->detritus + food * 0.20f, 0.0f, 2.0f);
 
-        if (m->energy > 0.80f && active < micro_cap && rng_f(s) < 0.014f * dt) {
-            spawn_micro(s, m->x + rng_range(s, -4.0f, 4.0f), m->y + rng_range(s, -4.0f, 4.0f), 0.46f, 0.0f);
-            m->energy -= 0.42f;
-            active++;
+        if (m->energy > 0.80f && rng_f(s) < 0.014f * dt) {
+            if (spawn_micro(s, m->x + rng_range(s, -4.0f, 4.0f), m->y + rng_range(s, -4.0f, 4.0f), 0.46f, 0.0f) >= 0) {
+                m->energy -= 0.42f;
+            }
+        } else if (m->energy > 0.68f && m->age > 260.0f && rng_f(s) < 0.0007f * dt) {
+            /* Mature ostracods/copepods shed bet-hedging resting eggs (ephippia) */
+            if (spawn_propagule(s, PROP_EPHIPPIUM, m->x, m->y,
+                                rng_range(s, 400.0f, 3600.0f), rng_range(s, 24000.0f, 56000.0f)) >= 0) {
+                m->energy -= 0.14f;
+            }
         } else if (m->energy <= 0.02f || m->age >= m->max_age) {
             c->detritus = clampf(c->detritus + 0.04f, 0.0f, 2.0f);
+            /* Stressed or aging microfauna shed sinking ephippia / resting eggs */
+            if (m->age > 220.0f && rng_f(s) < 0.28f) {
+                spawn_propagule(s, PROP_EPHIPPIUM, m->x, m->y,
+                                rng_range(s, 400.0f, 3600.0f), rng_range(s, 24000.0f, 56000.0f));
+            }
             m->active = false;
-            active--;
         }
-    }
-
-    if (active < 2) {
-        s->dormant_micro += dt;
-        if (s->dormant_micro > 85.0f && (s->stats.avg_water_algae > 0.025f || s->stats.avg_detritus > 0.25f)) {
-            s->dormant_micro = 0.0f;
-            float mx = rng_range(s, 12.0f, (float)s->width - 12.0f);
-            spawn_micro(s, mx, rng_range(s, (float)s->waterline_y + 12.0f, sim_substrate_y_at(s, mx) - 10.0f), 0.60f, 0.0f);
-        }
-    } else {
-        s->dormant_micro = 0.0f;
     }
 }
 
-/* --- Sub-step: Top trophic layer (Hydra micro-predators — Lotka-Volterra follower) --- */
+/* --- Sub-step: Top trophic layer (Hydra micro-predators — purely prey regulated) --- */
 static void step_hydra(Sim *s, float dt) {
-    float ascale = sim_area_scale(s);
-    int hydra_cap = scaled_cap(22, ascale, MAX_HYDRA);
-
-    int active = 0;
-    for (int i = 0; i < MAX_HYDRA; i++) {
-        if (s->hydra[i].active) active++;
-    }
-
     for (int i = 0; i < MAX_HYDRA; i++) {
         Hydra *h = &s->hydra[i];
         if (!h->active) continue;
@@ -1677,43 +1798,166 @@ static void step_hydra(Sim *s, float dt) {
         Cell *c = &s->grid[grid_idx(s, gx, gy)];
 
         float nh3_stress = (c->ammonia > 0.35f) ? (c->ammonia - 0.35f) * 0.010f : 0.0f;
-        float met = (0.0014f + (c->o2 < 0.25f ? 0.003f : 0.0f) + nh3_stress) * dt;
+        float met = (0.00120f + (c->o2 < 0.25f ? 0.003f : 0.0f) + nh3_stress) * dt;
         h->energy = clampf(h->energy - met, 0.0f, 1.0f);
         h->length = 4.2f + 4.0f * h->energy;
         c->ammonia = clampf(c->ammonia + met * 0.18f, 0.0f, 1.5f);
 
-        if (h->energy > 0.84f && active < hydra_cap && rng_f(s) < 0.0055f * dt) {
-            spawn_hydra(s, h->x + rng_range(s, -12.0f, 12.0f),
-                        h->y + rng_range(s, -10.0f, 10.0f),
-                        h->plant_idx, clampf(h->plant_frac + rng_range(s, -0.18f, 0.18f), 0.35f, 0.85f),
-                        0.52f, 0.0f);
-            h->energy -= 0.40f;
-            active++;
+        if (h->energy > 0.86f && rng_f(s) < 0.0038f * dt) {
+            if (spawn_hydra(s, h->x + rng_range(s, -12.0f, 12.0f),
+                            h->y + rng_range(s, -10.0f, 10.0f),
+                            h->plant_idx, clampf(h->plant_frac + rng_range(s, -0.18f, 0.18f), 0.35f, 0.85f),
+                            0.52f, 0.0f) >= 0) {
+                h->energy -= 0.40f;
+            }
+        } else if (h->energy > 0.65f && h->age > 500.0f && rng_f(s) < 0.0007f * dt) {
+            /* Mature polyps periodically shed hardened thecate resting cysts */
+            if (spawn_propagule(s, PROP_HYDRA_CYST, h->x, h->y,
+                                rng_range(s, 500.0f, 3800.0f), rng_range(s, 26000.0f, 64000.0f)) >= 0) {
+                h->energy -= 0.14f;
+            }
         } else if (h->energy <= 0.02f || h->age >= h->max_age) {
             c->detritus = clampf(c->detritus + 0.07f, 0.0f, 2.0f);
+            /* Stressed or aging Hydra deposit hardened resting cysts */
+            if (h->age > 350.0f && rng_f(s) < 0.55f) {
+                spawn_propagule(s, PROP_HYDRA_CYST, h->x, h->y,
+                                rng_range(s, 500.0f, 3800.0f), rng_range(s, 26000.0f, 64000.0f));
+            }
             h->active = false;
-            active--;
         }
     }
+}
 
-    if (active == 0) {
-        s->dormant_hydra += dt;
-        int prey_gate = scaled_cap(22, ascale, MAX_MICROFAUNA / 2);
-        if (s->dormant_hydra > 140.0f && s->stats.microfauna >= prey_gate) {
-            s->dormant_hydra = 0.0f;
-            int pidx = -1;
-            for (int i = 0; i < MAX_PLANTS; i++) {
-                if (s->plants[i].active && s->plants[i].height > 20.0f) {
-                    pidx = i;
-                    break;
+/* --- Sub-step: Physical resting propagules (rhizomes, turions, cocoons, ephippia, cysts) --- */
+static void step_propagules(Sim *s, float dt) {
+    int gy_surf = px_to_gy(s, (float)s->waterline_y + 3.0f);
+
+    for (int i = 0; i < MAX_PROPAGULES; i++) {
+        Propagule *pr = &s->propagules[i];
+        if (!pr->active) continue;
+
+        pr->age += dt;
+        float sy = sim_substrate_y_at(s, pr->x);
+
+        /* Finite viability: ungerminated resting stages eventually decay back to detritus */
+        if (pr->age >= pr->max_age) {
+            Cell *cd = &s->grid[grid_idx(s, px_to_gx(s, pr->x), px_to_gy(s, sy + 2.0f))];
+            cd->detritus = clampf(cd->detritus + 0.03f, 0.0f, 2.0f);
+            pr->active = false;
+            continue;
+        }
+
+        /* Buoyant duckweed turion floating up to the waterline */
+        if (pr->kind == PROP_TURION && pr->rising) {
+            pr->y += pr->vy * dt;
+            if (pr->y <= (float)s->waterline_y + 2.0f) {
+                spawn_duckweed(s, pr->x, rng_range(s, 1.3f, 2.0f), 0.56f, 0.0f);
+                pr->active = false;
+            }
+            continue;
+        }
+
+        /* Gravity settling onto/into substrate when freshly shed into water */
+        float rest_y = sy + ((pr->kind == PROP_RHIZOME_VAL || pr->kind == PROP_RHIZOME_STEM ||
+                              pr->kind == PROP_WORM_COCOON) ? 4.0f : 1.0f);
+        if (pr->y < rest_y) {
+            pr->y += fmaxf(4.0f, pr->vy) * dt;
+            if (pr->y >= rest_y) {
+                pr->y = rest_y;
+                pr->vy = 0.0f;
+            }
+            continue;
+        }
+
+        /* Obligate dormancy period before responding to local environmental cues */
+        if (pr->age < pr->min_dormancy) continue;
+
+        int gx = px_to_gx(s, pr->x);
+        int gy_mid = px_to_gy(s, 0.5f * ((float)s->waterline_y + sy));
+        Cell *c_sub = &s->grid[grid_idx(s, gx, px_to_gy(s, sy + 3.0f))];
+        Cell *c_wat = &s->grid[grid_idx(s, gx, px_to_gy(s, sy - 4.0f))];
+        Cell *c_mid = &s->grid[grid_idx(s, gx, gy_mid)];
+
+        if (pr->kind == PROP_RHIZOME_VAL || pr->kind == PROP_RHIZOME_STEM) {
+            /* Sprout when light reaches bare sand & local nitrate is available */
+            if (c_wat->light > 0.22f && c_sub->nitrate > 0.14f && rng_f(s) < 0.004f * dt) {
+                bool crowded = false;
+                for (int j = 0; j < MAX_PLANTS; j++) {
+                    if (s->plants[j].active && fabsf(s->plants[j].x - pr->x) < 8.5f) {
+                        crowded = true;
+                        break;
+                    }
+                }
+                if (!crowded) {
+                    PlantKind pk = (pr->kind == PROP_RHIZOME_VAL) ? PLANT_VAL : PLANT_STEM;
+                    if (spawn_plant(s, pk, pr->x, rng_range(s, 8.0f, 13.0f), 0.58f, 0.0f) >= 0) {
+                        pr->active = false;
+                    }
                 }
             }
-            float hx = (pidx >= 0) ? s->plants[pidx].x : rng_range(s, 20.0f, (float)s->width - 20.0f);
-            float hy = sim_substrate_y_at(s, hx) - 28.0f;
-            spawn_hydra(s, hx, hy, pidx, 0.6f, 0.62f, 0.0f);
+        } else if (pr->kind == PROP_TURION) {
+            /* Become buoyant & float up when surface light + upper-column nutrients + open water exist */
+            int gy_surf2 = clampi(gy_surf + 1, 0, s->grid_h - 1);
+            Cell *c_s1 = &s->grid[grid_idx(s, gx, gy_surf)];
+            Cell *c_s2 = &s->grid[grid_idx(s, gx, gy_surf2)];
+            float eff_n = 1.75f * (0.5f * (c_s1->ammonia + c_s2->ammonia))
+                        + 0.95f * (0.5f * (c_s1->nitrate + c_s2->nitrate));
+            if (s->ambient_light > 0.34f && eff_n > 0.10f && rng_f(s) < 0.0025f * dt) {
+                bool blocked = false;
+                for (int j = 0; j < MAX_DUCKWEED; j++) {
+                    if (s->duckweed[j].active && fabsf(s->duckweed[j].x - pr->x) < 7.5f) {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if (!blocked) {
+                    pr->rising = true;
+                    pr->vy = -rng_range(s, 7.5f, 11.5f);
+                }
+            }
+        } else if (pr->kind == PROP_WORM_COCOON) {
+            Cell *c_coc = &s->grid[grid_idx(s, gx, px_to_gy(s, pr->y))];
+            if ((c_coc->detritus > 0.22f || c_sub->detritus > 0.22f) && c_wat->o2 > 0.22f && rng_f(s) < 0.0009f * dt) {
+                if (spawn_worm(s, pr->x, 0.52f, 0.0f) >= 0) {
+                    pr->active = false;
+                }
+            }
+        } else if (pr->kind == PROP_EPHIPPIUM) {
+            /* Resting eggs wait for a genuine algal bloom / sunlit food pulse rather than hatching into a dark desert */
+            bool bloom = (c_mid->water_algae > 0.068f) ||
+                         (c_mid->light > 0.30f && c_mid->water_algae > 0.045f);
+            if (c_mid->o2 > 0.34f && bloom && rng_f(s) < 0.0009f * dt) {
+                if (spawn_micro(s, pr->x, sy - rng_range(s, 6.0f, 18.0f), 0.60f, 0.0f) >= 0) {
+                    pr->active = false;
+                }
+            }
+        } else if (pr->kind == PROP_HYDRA_CYST) {
+            if (c_mid->o2 > 0.38f && c_mid->ammonia < 0.28f && rng_f(s) < 0.0009f * dt) {
+                bool prey_near = false;
+                for (int m = 0; m < MAX_MICROFAUNA; m++) {
+                    if (s->microfauna[m].active && fabsf(s->microfauna[m].x - pr->x) < 55.0f) {
+                        prey_near = true;
+                        break;
+                    }
+                }
+                if (prey_near) {
+                    int pidx = -1;
+                    float best_dx = 28.0f;
+                    for (int p = 0; p < MAX_PLANTS; p++) {
+                        if (s->plants[p].active && s->plants[p].height > 20.0f) {
+                            float dx = fabsf(s->plants[p].x - pr->x);
+                            if (dx < best_dx) { best_dx = dx; pidx = p; }
+                        }
+                    }
+                    float hx = (pidx >= 0) ? s->plants[pidx].x : pr->x;
+                    float hy = (pidx >= 0) ? (sim_substrate_y_at(s, hx) - s->plants[pidx].height * 0.55f)
+                                           : (sy - rng_range(s, 14.0f, 36.0f));
+                    if (spawn_hydra(s, hx, hy, pidx, 0.55f, 0.60f, 0.0f) >= 0) {
+                        pr->active = false;
+                    }
+                }
+            }
         }
-    } else {
-        s->dormant_hydra = 0.0f;
     }
 }
 
@@ -1812,6 +2056,7 @@ static void update_stats(Sim *s) {
     for (int i = 0; i < MAX_MICROFAUNA; i++) if (s->microfauna[i].active) st.microfauna++;
     for (int i = 0; i < MAX_HYDRA; i++)      if (s->hydra[i].active) st.hydra++;
     for (int i = 0; i < MAX_BUBBLES; i++)    if (s->bubbles[i].active) st.bubbles++;
+    for (int i = 0; i < MAX_PROPAGULES; i++) if (s->propagules[i].active) st.propagules++;
 
     s->stats = st;
 }
@@ -1839,6 +2084,7 @@ void sim_step_coarse(Sim *s, float dt, float ambient_light, float season_temp, f
         step_shrimp(s, bio_step);
         step_microfauna(s, bio_step);
         step_hydra(s, bio_step);
+        step_propagules(s, bio_step);
         step_particles(s, step);
     }
 
@@ -1847,4 +2093,58 @@ void sim_step_coarse(Sim *s, float dt, float ambient_light, float season_temp, f
 
 void sim_step(Sim *s, float dt, float ambient_light, float season_temp) {
     sim_step_coarse(s, dt, ambient_light, season_temp, 0.25f);
+}
+
+int sim_restock(Sim *s, const char *guild) {
+    if (!s || !s->grid || !guild) return 0;
+    bool all = (strcmp(guild, "all") == 0);
+    int added = 0;
+
+    if (all || strcmp(guild, "plants") == 0) {
+        for (int i = 0; i < 4; i++) {
+            float x = rng_range(s, 18.0f, (float)s->width - 18.0f);
+            if (spawn_plant(s, (i % 2 == 0) ? PLANT_VAL : PLANT_STEM, x, 14.0f, 0.72f, 0.0f) >= 0) added++;
+        }
+    }
+    if (all || strcmp(guild, "duckweed") == 0) {
+        for (int i = 0; i < 6; i++) {
+            float x = rng_range(s, 18.0f, (float)s->width - 18.0f);
+            if (spawn_duckweed(s, x, rng_range(s, 1.5f, 2.2f), 0.72f, 0.0f) >= 0) added++;
+        }
+    }
+    if (all || strcmp(guild, "worms") == 0) {
+        for (int i = 0; i < 6; i++) {
+            if (spawn_worm(s, rng_range(s, 16.0f, (float)s->width - 16.0f), 0.72f, 0.0f) >= 0) added++;
+        }
+    }
+    if (all || strcmp(guild, "snails") == 0) {
+        for (int i = 0; i < 4; i++) {
+            float x = rng_range(s, 18.0f, (float)s->width - 18.0f);
+            float y = rng_range(s, (float)s->waterline_y + 12.0f, sim_substrate_y_at(s, x) - 8.0f);
+            if (spawn_snail(s, x, y, 0.85f, 0.75f, 0.0f) >= 0) added++;
+        }
+    }
+    if (all || strcmp(guild, "shrimp") == 0) {
+        for (int i = 0; i < 5; i++) {
+            float x = rng_range(s, 20.0f, (float)s->width - 20.0f);
+            float y = sim_substrate_y_at(s, x) - rng_range(s, 8.0f, 26.0f);
+            if (spawn_shrimp(s, x, y, 0.86f, 0.78f, 0.0f) >= 0) added++;
+        }
+    }
+    if (all || strcmp(guild, "micro") == 0) {
+        for (int i = 0; i < 12; i++) {
+            float x = rng_range(s, 12.0f, (float)s->width - 12.0f);
+            float y = rng_range(s, (float)s->waterline_y + 10.0f, sim_substrate_y_at(s, x) - 8.0f);
+            if (spawn_micro(s, x, y, 0.72f, 0.0f) >= 0) added++;
+        }
+    }
+    if (all || strcmp(guild, "hydra") == 0) {
+        for (int i = 0; i < 3; i++) {
+            float x = rng_range(s, 20.0f, (float)s->width - 20.0f);
+            float y = sim_substrate_y_at(s, x) - rng_range(s, 20.0f, 50.0f);
+            if (spawn_hydra(s, x, y, -1, 0.5f, 0.75f, 0.0f) >= 0) added++;
+        }
+    }
+    update_stats(s);
+    return added;
 }

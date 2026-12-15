@@ -403,6 +403,48 @@ static void render_substrate_and_worms(uint32_t *fb, const Sim *s) {
         }
     }
 
+    for (int i = 0; i < MAX_PROPAGULES; i++) {
+        const Propagule *pr = &s->propagules[i];
+        if (!pr->active) continue;
+        float sub_y = sim_substrate_y_at(s, pr->x);
+        if (pr->y < sub_y - 1.5f) continue; /* Water-column propagules drawn in render_water_life */
+        int px = (int)roundf(pr->x);
+        int py = (int)roundf(pr->y);
+        if (py < wl + 2 || py >= H - 1) continue;
+
+        switch (pr->kind) {
+            case PROP_RHIZOME_VAL:
+            case PROP_RHIZOME_STEM:
+                blend_px(fb, W, H, px, py,
+                         (int)(152 * light_mul), (int)(164 * light_mul), (int)(102 * light_mul), 0.72f);
+                blend_px(fb, W, H, px + 1, py,
+                         (int)(116 * light_mul), (int)(130 * light_mul), (int)(78 * light_mul), 0.64f);
+                break;
+            case PROP_TURION:
+                blend_px(fb, W, H, px, py,
+                         (int)(52 * light_mul), (int)(122 * light_mul), (int)(54 * light_mul), 0.90f);
+                blend_px(fb, W, H, px + 1, py,
+                         (int)(86 * light_mul), (int)(156 * light_mul), (int)(68 * light_mul), 0.85f);
+                break;
+            case PROP_WORM_COCOON:
+                blend_px(fb, W, H, px, py,
+                         (int)(202 * light_mul), (int)(154 * light_mul), (int)(78 * light_mul), 0.74f);
+                blend_px(fb, W, H, px + 1, py,
+                         (int)(166 * light_mul), (int)(122 * light_mul), (int)(58 * light_mul), 0.60f);
+                break;
+            case PROP_EPHIPPIUM:
+                blend_px(fb, W, H, px, py,
+                         (int)(212 * light_mul), (int)(202 * light_mul), (int)(172 * light_mul), 0.78f);
+                break;
+            case PROP_HYDRA_CYST:
+                blend_px(fb, W, H, px, py,
+                         (int)(138 * light_mul), (int)(182 * light_mul), (int)(128 * light_mul), 0.78f);
+                break;
+            default:
+                break;
+        }
+    }
+
     for (int i = 0; i < MAX_WORMS; i++) {
         const Worm *w = &s->worms[i];
         if (!w->active) continue;
@@ -439,6 +481,41 @@ static void render_water_life(uint32_t *fb, const Sim *s) {
         blend_px(fb, W, H, (int)m->x, (int)m->y,
                  (int)(160 * light_mul), (int)(178 * light_mul), (int)(152 * light_mul),
                  m->alpha * 0.45f);
+    }
+
+    /* Sinking propagules and buoyant ascending duckweed turions */
+    for (int i = 0; i < MAX_PROPAGULES; i++) {
+        const Propagule *pr = &s->propagules[i];
+        if (!pr->active) continue;
+        float sub_y = sim_substrate_y_at(s, pr->x);
+        if (pr->y >= sub_y - 1.5f) continue; /* Substrate resting stages drawn in render_substrate_and_worms */
+        int px = (int)roundf(pr->x);
+        int py = (int)roundf(pr->y);
+
+        if (pr->kind == PROP_TURION) {
+            if (pr->rising) {
+                blend_px(fb, W, H, px, py,
+                         (int)(64 * light_mul), (int)(158 * light_mul), (int)(60 * light_mul), 0.94f);
+                blend_px(fb, W, H, px + 1, py,
+                         (int)(108 * light_mul), (int)(192 * light_mul), (int)(84 * light_mul), 0.90f);
+                blend_px(fb, W, H, px, py - 1,
+                         (int)(184 * light_mul), (int)(234 * light_mul), (int)(206 * light_mul), 0.55f);
+            } else {
+                blend_px(fb, W, H, px, py,
+                         (int)(54 * light_mul), (int)(116 * light_mul), (int)(50 * light_mul), 0.88f);
+                blend_px(fb, W, H, px + 1, py,
+                         (int)(76 * light_mul), (int)(138 * light_mul), (int)(62 * light_mul), 0.78f);
+            }
+        } else if (pr->kind == PROP_EPHIPPIUM) {
+            blend_px(fb, W, H, px, py,
+                     (int)(214 * light_mul), (int)(204 * light_mul), (int)(174 * light_mul), 0.78f);
+        } else if (pr->kind == PROP_HYDRA_CYST) {
+            blend_px(fb, W, H, px, py,
+                     (int)(142 * light_mul), (int)(188 * light_mul), (int)(132 * light_mul), 0.78f);
+        } else {
+            blend_px(fb, W, H, px, py,
+                     (int)(162 * light_mul), (int)(154 * light_mul), (int)(108 * light_mul), 0.75f);
+        }
     }
 
     for (int i = 0; i < MAX_HYDRA; i++) {
@@ -496,37 +573,54 @@ static void render_water_life(uint32_t *fb, const Sim *s) {
         bg = (int)(bg * light_mul);
         bb = (int)(bb * light_mul);
 
-        int kick = ((int)sh->anim_phase) & 1;
+        int kick = sh->hiding ? 0 : (((int)sh->anim_phase) & 1);
+        float am = sh->hiding ? 0.74f : 1.0f;
         if (sh->size < 0.78f) {
             /* Compact juvenile dwarf shrimp */
-            blend_px(fb, W, H, x + f * 1, y - 1, br + 12, bg + 10, bb + 8, 0.90f);
-            blend_px(fb, W, H, x,         y - 1, br, bg, bb, 0.88f);
-            blend_px(fb, W, H, x - f * 1, y,     br - 12, bg - 12, bb - 12, 0.82f);
-            blend_px(fb, W, H, x - f * 2, y,     br - 18, bg - 18, bb - 18, 0.62f);
-            put_px(fb, W, H, x + f * 1, y - 2, rgb(18, 22, 24));
-            blend_px(fb, W, H, x,         y + kick, br, bg, bb, 0.55f);
-            blend_px(fb, W, H, x + f * 2, y - 2, 220, 224, 212, 0.42f);
-            blend_px(fb, W, H, x + f * 3, y - 2 - kick, 220, 224, 212, 0.28f);
+            blend_px(fb, W, H, x + f * 1, y - 1, br + 12, bg + 10, bb + 8, 0.90f * am);
+            blend_px(fb, W, H, x,         y - 1, br, bg, bb, 0.88f * am);
+            blend_px(fb, W, H, x - f * 1, y,     br - 12, bg - 12, bb - 12, 0.82f * am);
+            blend_px(fb, W, H, x - f * 2, y,     br - 18, bg - 18, bb - 18, 0.62f * am);
+            blend_px(fb, W, H, x + f * 1, y - 2, 18, 22, 24, 0.95f * am);
+            if (!sh->hiding) {
+                blend_px(fb, W, H, x,         y + kick, br, bg, bb, 0.55f);
+                blend_px(fb, W, H, x + f * 2, y - 2, 220, 224, 212, 0.42f);
+                blend_px(fb, W, H, x + f * 3, y - 2 - kick, 220, 224, 212, 0.28f);
+            }
         } else {
             /* Full adult dwarf shrimp */
-            blend_px(fb, W, H, x + f * 2, y - 1, br, bg, bb, 0.92f);
-            blend_px(fb, W, H, x + f * 1, y - 1, br + 15, bg + 12, bb + 10, 0.95f);
-            blend_px(fb, W, H, x,         y - 1, br, bg, bb, 0.92f);
-            blend_px(fb, W, H, x - f * 1, y - 1, br - 10, bg - 10, bb - 10, 0.88f);
-            blend_px(fb, W, H, x - f * 2, y,     br - 15, bg - 15, bb - 15, 0.85f);
-            blend_px(fb, W, H, x - f * 3, y + 1, br - 20, bg - 20, bb - 20, 0.72f);
-            blend_px(fb, W, H, x - f * 3, y,     br - 20, bg - 20, bb - 20, 0.55f);
+            blend_px(fb, W, H, x + f * 2, y - 1, br, bg, bb, 0.92f * am);
+            blend_px(fb, W, H, x + f * 1, y - 1, br + 15, bg + 12, bb + 10, 0.95f * am);
+            blend_px(fb, W, H, x,         y - 1, br, bg, bb, 0.92f * am);
+            blend_px(fb, W, H, x - f * 1, y - 1, br - 10, bg - 10, bb - 10, 0.88f * am);
+            blend_px(fb, W, H, x - f * 2, y,     br - 15, bg - 15, bb - 15, 0.85f * am);
+            blend_px(fb, W, H, x - f * 3, y + 1, br - 20, bg - 20, bb - 20, 0.72f * am);
+            blend_px(fb, W, H, x - f * 3, y,     br - 20, bg - 20, bb - 20, 0.55f * am);
 
-            put_px(fb, W, H, x + f * 2, y - 2, rgb(18, 22, 24));
+            blend_px(fb, W, H, x + f * 2, y - 2, 18, 22, 24, 0.95f * am);
 
-            blend_px(fb, W, H, x + f * 1, y + kick, br, bg, bb, 0.65f);
-            blend_px(fb, W, H, x,         y + (1 - kick), br, bg, bb, 0.65f);
-            blend_px(fb, W, H, x - f * 1, y + kick, br, bg, bb, 0.55f);
+            if (sh->berried_timer > 0.0f) {
+                /* Visible clutch of golden-amber eggs tucked under abdomen */
+                int er = (int)(238 * light_mul);
+                int eg = (int)(188 * light_mul);
+                int eb = (int)(66 * light_mul);
+                blend_px(fb, W, H, x,         y,     er, eg, eb, 0.92f * am);
+                blend_px(fb, W, H, x - f * 1, y,     er - 14, eg - 18, eb - 8, 0.90f * am);
+                blend_px(fb, W, H, x - f * 1, y + 1, er - 22, eg - 24, eb - 10, 0.72f * am);
+            }
 
-            int ant_y = y - 2 - (kick ? 0 : 1);
-            blend_px(fb, W, H, x + f * 3, y - 2, 220, 224, 212, 0.50f);
-            blend_px(fb, W, H, x + f * 4, ant_y, 220, 224, 212, 0.35f);
-            blend_px(fb, W, H, x + f * 5, ant_y, 220, 224, 212, 0.22f);
+            if (!sh->hiding) {
+                blend_px(fb, W, H, x + f * 1, y + kick, br, bg, bb, 0.65f);
+                blend_px(fb, W, H, x,         y + (1 - kick), br, bg, bb, 0.65f);
+                blend_px(fb, W, H, x - f * 1, y + kick, br, bg, bb, 0.55f);
+
+                int ant_y = y - 2 - (kick ? 0 : 1);
+                blend_px(fb, W, H, x + f * 3, y - 2, 220, 224, 212, 0.50f);
+                blend_px(fb, W, H, x + f * 4, ant_y, 220, 224, 212, 0.35f);
+                blend_px(fb, W, H, x + f * 5, ant_y, 220, 224, 212, 0.22f);
+            } else {
+                blend_px(fb, W, H, x + f * 3, y - 2, 210, 214, 202, 0.25f);
+            }
         }
     }
 
@@ -675,22 +769,32 @@ static void render_glass_pane(uint32_t *fb, const Sim *s, bool boost_biofilm, bo
         int ft_g = (int)(190 * light_mul);
         int ft_b = (int)(152 * light_mul);
 
-        int fx = (int)roundf(sn->x + hx * 1.2f);
-        int fy = (int)roundf(sn->y + hy * 1.2f);
-        blend_px(fb, W, H, fx, fy, ft_r, ft_g, ft_b, 0.88f);
-        blend_px(fb, W, H, sx, sy, ft_r, ft_g, ft_b, 0.85f);
+        int cx, cy;
+        if (sn->estivating) {
+            /* Retracted into closed shell (no extended foot or antennae) */
+            sh_r = (int)(sh_r * 0.86f);
+            sh_g = (int)(sh_g * 0.86f);
+            sh_b = (int)(sh_b * 0.86f);
+            cx = sx;
+            cy = sy;
+        } else {
+            int fx = (int)roundf(sn->x + hx * 1.2f);
+            int fy = (int)roundf(sn->y + hy * 1.2f);
+            blend_px(fb, W, H, fx, fy, ft_r, ft_g, ft_b, 0.88f);
+            blend_px(fb, W, H, sx, sy, ft_r, ft_g, ft_b, 0.85f);
 
-        float px_perp = -hy;
-        float py_perp = hx;
-        blend_px(fb, W, H, (int)roundf(sn->x + hx * 2.6f + px_perp * 1.1f),
-                           (int)roundf(sn->y + hy * 2.6f + py_perp * 1.1f),
-                           ft_r, ft_g, ft_b, 0.70f);
-        blend_px(fb, W, H, (int)roundf(sn->x + hx * 2.6f - px_perp * 1.1f),
-                           (int)roundf(sn->y + hy * 2.6f - py_perp * 1.1f),
-                           ft_r, ft_g, ft_b, 0.70f);
+            float px_perp = -hy;
+            float py_perp = hx;
+            blend_px(fb, W, H, (int)roundf(sn->x + hx * 2.6f + px_perp * 1.1f),
+                               (int)roundf(sn->y + hy * 2.6f + py_perp * 1.1f),
+                               ft_r, ft_g, ft_b, 0.70f);
+            blend_px(fb, W, H, (int)roundf(sn->x + hx * 2.6f - px_perp * 1.1f),
+                               (int)roundf(sn->y + hy * 2.6f - py_perp * 1.1f),
+                               ft_r, ft_g, ft_b, 0.70f);
 
-        int cx = (int)roundf(sn->x - hx * 1.0f);
-        int cy = (int)roundf(sn->y - hy * 1.0f);
+            cx = (int)roundf(sn->x - hx * 1.0f);
+            cy = (int)roundf(sn->y - hy * 1.0f);
+        }
         if (sn->size < 0.72f) {
             /* Tiny baby snail */
             put_px(fb, W, H, cx, cy, rgb(sh_r + 22, sh_g + 22, sh_b + 16));
@@ -833,10 +937,10 @@ static void render_hud(uint32_t *fb, const Sim *s, const BrightnessSensor *bs,
              (int)roundf(s->stats.avg_water_algae * 100.0f));
 
     snprintf(line2, sizeof(line2),
-             "PLT:%2d DW:%2d WRM:%2d SNL:%2d EGG:%2d SHR:%2d MIC:%3d HYD:%2d",
+             "PLT:%2d DW:%2d WRM:%2d SNL:%2d EGG:%2d SHR:%2d MIC:%3d HYD:%2d PRP:%3d",
              s->stats.plants, s->stats.duckweed, s->stats.worms,
              s->stats.snails, s->stats.eggs, s->stats.shrimp,
-             s->stats.microfauna, s->stats.hydra);
+             s->stats.microfauna, s->stats.hydra, s->stats.propagules);
 
     if (ls) {
         int hh = (int)floorf(ls->hour_of_day);

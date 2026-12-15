@@ -37,6 +37,7 @@ typedef struct {
     double max_catchup_hours;
     double autosave_seconds;
     char state_path[1024];
+    const char *restock_guild;
 } AppConfig;
 
 int run_sdl_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, const AppConfig *cfg);

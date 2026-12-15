@@ -25,7 +25,7 @@ Two dynamically allocated spatial grids couple the continuous environment to dis
 2. **Fine front-glass biofilm grid (`ceil(width/4) × ceil(height/4)`, `4 × 4` px per cell):**
    Stores periphyton / glass-algae density (`biofilm ∈ [0, 1]`) growing directly on the front glass pane. Its higher resolution allows grazing snails to carve distinct, persistent clear trails across the glass.
 
-When a window or display changes dimensions (or a saved state is loaded onto a differently shaped display), `sim_resize` bilinearly resamples both grids and the substrate contour, proportionally remaps all organisms into the new water column and substrate bounds, and adjusts soft carrying capacities with tank width (`width / 320` for rooted plants, duckweed, and worms) and area (`(width * height) / (320 * 180)` for snails, shrimp, microfauna, and *Hydra*).
+When a window or display changes dimensions (or a saved state is loaded onto a differently shaped display), `sim_resize` bilinearly resamples both grids and the substrate contour and proportionally remaps all organisms into the new water column and substrate bounds. Population sizes themselves are **not** artificially soft-capped—instead, tank width, water volume, and surface area naturally set emergent carrying capacities through physical spacing (for rooted runners and monolayer duckweed), nutrient budgets, glass biofilm area, and predator-prey encounters.
 
 ### Fixed sub-stepping & seasonal thermal pacing
 
@@ -39,11 +39,12 @@ In each sub-step, systems update in a deterministic causal order:
 1. `step_environment` (light propagation, microbial decomposition, gas exchange, phytoplankton, diffusion/settling, glass biofilm)
 2. `step_plants` (rooted plants + floating duckweed)
 3. `step_worms` (substrate cleanup crew)
-4. `step_snails` (egg incubation + glass grazing)
-5. `step_shrimp` (scavenging & swimming)
+4. `step_snails` (egg incubation + glass grazing & estivation)
+5. `step_shrimp` (scavenging, hiding refuge, berried egg carriage & swimming)
 6. `step_microfauna` (zooplankton grazing & darting)
 7. `step_hydra` (ambush predation & budding)
-8. `step_particles` ($\text{O}_2$ bubbles & drifting motes)
+8. `step_propagules` (gravity settling, buoyant turion ascent, viability decay, & local cue germination)
+9. `step_particles` ($\text{O}_2$ bubbles & drifting motes)
 
 ---
 
@@ -146,18 +147,18 @@ All grid values are clamped to bounded physiological ranges (`o2 ∈ [0.05, 1.4]
 1. **Stage 1 — Heterotrophic mineralization (`detritus -> ammonia`):**
    Microbes (`0.0014/s` in substrate, `0.0009/s` in water, scaled by $\text{O}_2$) and **detritus worms** convert settled `detritus` into `ammonia` (`NH3/NH4+`) while consuming $\text{O}_2$. Animals also excrete a portion of metabolized food directly as `ammonia`.
 2. **Stage 2 — Lagged aerobic nitrification (`ammonia -> nitrate`):**
-   Nitrifying bacteria (`nitrifiers`, `0.018/s` in substrate, `0.0075/s` in water, requiring `o2 > 0.12`) oxidize `ammonia` into `nitrate` (`NO3-`) while consuming `0.30 * nitrified` of $\text{O}_2$.
-   - The `nitrifiers` pool adapts slowly (`+0.0055 * ammonia * nit_o2 * (1 - nitrifiers)` growth vs. `-0.00032` decay), creating a **real biological cycling lag** whenever a large senescing plant collapses or a soil pocket surfaces.
-   - **Differential affinity creates succession:** Fast opportunists (microalgae `1.65×`, duckweed `1.75×`, biofilm `1.55×`) eagerly exploit transient ammonia spikes, whereas rooted vascular plants strongly prefer mineralized `nitrate` (`0.80×` vs `0.35×` for ammonia). Meanwhile, elevated `ammonia` stresses sensitive dwarf shrimp (`> 0.28`) and pauses their breeding (`>= 0.26`).
+   Nitrifying bacteria (`nitrifiers`, `0.026/s` in substrate, `0.011/s` in water, requiring `o2 > 0.12`) oxidize `ammonia` into `nitrate` (`NO3-`) while consuming `0.20 * nitrified` of $\text{O}_2$.
+   - The `nitrifiers` pool adapts slowly (`+0.0085 * ammonia * nit_o2 * (1 - nitrifiers)` growth vs. `-0.00032` decay), creating a **real biological cycling lag** whenever a large senescing plant collapses or a soil pocket surfaces.
+   - **Differential affinity creates succession:** Fast opportunists (microalgae `1.65×`, duckweed `1.75×`, biofilm `1.55×`) eagerly exploit transient ammonia spikes, whereas rooted vascular plants strongly prefer mineralized `nitrate` (`0.80×` vs `0.35×` for ammonia). Meanwhile, elevated water-column `ammonia` stresses sensitive dwarf shrimp (`> 0.34`) and drives them into low-metabolism hiding cover.
 
 ### Deep Walstad soil pockets & anaerobic micro-bubbles
-Every `140–380 s`, a random substrate column releases a small localized pocket of buried `detritus` (`+0.22..0.45`) and `ammonia` (`+0.08..0.18`), accompanied by a visible rising soil gas bubble (`from_soil = true`). This breaks spatial uniformity so localized growth hotspots and worm congregations shift across the tank floor over time.
+Every `220–480 s`, a random substrate column releases a small localized pocket of buried `detritus` (`+0.16..0.32`) and `ammonia` (`+0.05..0.12`), accompanied by a visible rising soil gas bubble (`from_soil = true`). This breaks spatial uniformity so localized growth hotspots and worm congregations shift across the tank floor over time.
 
 ### Surface gas exchange, phytoplankton, diffusion & biofilm
 - **Surface $\text{O}_2$ exchange:** Relaxes top water cells toward `0.85` at `0.065 / s`.
 - **Suspended microalgae:** Driven by `eff_n = 1.65 * ammonia + 0.85 * nitrate` (`K = 0.22`, growth rate `0.024 / s`), creating visible emerald water blooms after ammonia/nutrient surges that subsequently fuel copepod/ostracod booms.
-- **Diffusion & settling:** 4-neighbor diffusion of `o2`, `ammonia`, `nitrate`, and `water_algae` (`0.14 * dt` in water, `0.03 * dt` in substrate pore water), plus downward gravity settling of `detritus` (`0.12 * dt`).
-- **Front-glass biofilm (`80 × 45`):** Grows on `eff_n = 1.55 * ammonia + 0.85 * nitrate` (`0.0110 / s`, quadratic sloughing `0.0012 * bf^2`), allowing mossy patches to build up between snail grazing sweeps.
+- **Diffusion & settling:** 4-neighbor diffusion of `o2`, `ammonia`, `nitrate`, and `water_algae` (`0.18 * dt` in water, `0.025 * dt` in substrate pore water), plus downward gravity settling of `detritus` (`0.12 * dt`).
+- **Front-glass biofilm (`ceil(W/4) × ceil(H/4)`):** Grows on `eff_n = 1.55 * ammonia + 0.85 * nitrate` (`0.0110 / s`, quadratic sloughing `0.0012 * bf^2`), allowing mossy patches to build up between snail grazing sweeps.
 
 ---
 
@@ -168,39 +169,40 @@ Every `140–380 s`, a random substrate column releases a small localized pocket
 #### Rooted Plants (`Plant`: *Vallisneria* ribbon grass & leafy stem plants)
 - **Canopy competition & nitrate uptake:** Taller neighbors within `14 px` partially shade shorter stems (`up to 58%`). Plants pull primarily `nitrate` (`0.80×`) plus minor `ammonia` (`0.35×`), mostly via roots (`72%` substrate, `28%` mid-water), through a hyperbolic P-I curve (`K = 0.26`).
 - **Senescence & aquascape succession:** Each plant has a finite natural lifespan (`max_age ∈ [3000, 7600] s`). Past `72%` of its lifespan, photosynthetic vigor declines, foliage visibly yellows from emerald $\to$ olive-gold $\to$ russet-tan, and the stem thins before collapsing into a localized detritus pulse (`+0.28..0.66`) that feeds worms, triggers a local ammonia mini-cycle, and opens a sunlit gap where a runner (or the alternate plant species) sprouts.
-- **$\text{O}_2$ pearling & propagation:** Vigorous sunlit leaves emit rising $\text{O}_2$ bubbles; healthy young/mature stems propagate runners into open gaps (`±34 px`, min spacing `7 px`, loose ceiling `50 * wscale`).
+- **$\text{O}_2$ pearling & propagation:** Vigorous sunlit leaves emit rising $\text{O}_2$ bubbles; healthy young/mature stems propagate runners into open gaps (`±34 px`, regulated purely by physical substrate spacing `>= 7 px` and nitrate/light availability).
 
 #### Floating Duckweed Rafts (`Duckweed`)
-- **Cohesive drifting mats:** Surface-tension cohesion pulls nearby fronds (`3.5–18 px`) into wandering rafts pushed by a slowly reversing surface current (`sin(0.0025 * t)`), casting moving dappled shade across the tank.
-- **Boom & turnover:** Opportunistically thrives on surface `ammonia + nitrate`, lives `1100–2800 s`, and cycles naturally between sparse fronds and lush rafts (`loose ceiling 56 * wscale`).
+- **Physical monolayer & drifting mats:** Surface-tension cohesion + elastic non-overlapping repulsion (`min_sep = size_i + size_j + 1.4 px`) and gentle spatially varying surface eddies pull fronds into wandering floating mats across open water.
+- **Open-surface budding & self-shading:** Opportunistically thrives on surface `ammonia + nitrate`, lives `1100–2800 s`, buds only into open physical water surface (no neighbor within `6.5 px`), and strongly self-shades (`up to 86%`) when crowded—naturally limiting mats to a realistic monolayer with zero artificial population cap.
 
 ---
 
-### 5.2 Cleanup Crew, Grazers, & Predators — Lifespans & Waves
+### 5.2 Cleanup Crew, Grazers, & Predators — Uncapped Emergent Waves
 
-Every animal guild has a finite natural lifespan (`age / max_age`), visibly growing juveniles (tiny baby snails `0.50 -> 1.32`, compact juvenile shrimp `0.58 -> 1.05`), and loosened array ceilings so **food, water quality, predation, and generational lags** drive real oscillations rather than flat plateaus:
+Every animal guild has a finite natural lifespan (`age / max_age`), visibly growing juveniles (tiny baby snails `0.50 -> 1.32`, compact juvenile shrimp `0.58 -> 1.05`), and **no artificial soft population caps** (only generous memory-safety array limits in [src/sim.h](src/sim.h)), so **food, water quality, predation, and generational lags** exclusively govern population waves:
 
-- **Detritus Worms (`max_age 2200–5200 s`):** Creep up substrate `detritus` gradients, emerge higher out of the sand when $\text{O}_2$ dips, accelerate `detritus -> ammonia` breakdown, and surge right after plant collapses.
-- **Snails & Egg Clutches (`max_age 2600–6200 s`, incubation `140–240 s`):** Steer toward mossy glass `biofilm` patches, carve crisp clear trails, grow from tiny hatchlings to adults, and lay clutches during biofilm blooms—creating visible glass-algae $\leftrightarrow$ snail waves.
-- **Dwarf Shrimp (`max_age 3200–7400 s`):** Alternate between perched foraging (detritus + biofilm) and gliding swims; sensitive to elevated `ammonia > 0.28` and hypoxia `o2 < 0.28`, visibly reflecting water quality shifts.
-- **Ostracods & Copepods (`max_age 700–1800 s`):** Fast-turnover density-dependent grazers of suspended `water_algae` (above `0.008` refuge floor) and fine detritus; swarm during emerald algal pulses and thin out as water clears.
-- ***Hydra* Polyps (`max_age 1800–4400 s`):** Sessile stem/glass ambush predators (`13 px` tentacle reach, digest glow on capture) that bud into colonies following microfauna booms and recede when prey thins.
+- **Detritus Worms (`max_age 2200–5200 s`):** Creep up substrate `detritus` gradients, feed from the richer of their burrow depth or top sediment (niche-partitioned bioturbation), emerge higher out of the sand when $\text{O}_2$ dips, release `ammonia` into the upper soil biofilter, and deposit buried egg cocoons.
+- **Snails & Egg Clutches (`max_age 2600–6200 s`, incubation `140–240 s`):** Steer toward mossy glass `biofilm` patches all the way to the glass edges (`x ∈ [1.5, W - 1.5]`), carve crisp clear trails, grow from tiny hatchlings to adults, and lay `1–3` egg clutches. Under toxic water (`NH3 > 0.48` or `O2 < 0.20`) or genuine local bare-glass famine (`near_bf < 0.035`), snails retract visibly into their closed shells (**estivation**, cutting metabolism to ~`3.5%` and aging to `14%`) while egg clutch development slows to `20%` until water recovers.
+- **Dwarf Shrimp (`max_age 3200–7400 s`):** Alternate between perched foraging (surface detritus, glass biofilm, and settled microalgae on plant leaves) and gliding swims. Mature females carry visible golden-amber egg clutches (**berried**, `260–400 s`) tucked under their abdomen before releasing juvenile shrimplets. During water-quality stress (`NH3 > 0.34` or `O2 < 0.20`), shrimp hunker motionless in low-metabolism **hiding** cover near the substrate/stems instead of swimming.
+- **Ostracods & Copepods (`max_age 700–1800 s`):** Fast-turnover density-dependent grazers of suspended `water_algae` (above `0.005` refuge floor) and fine detritus; swarm during emerald algal pulses, thin out as water clears, and shed sinking resting eggs (ephippia).
+- ***Hydra* Polyps (`max_age 1800–4400 s`):** Sessile stem/glass ambush predators (`13 px` tentacle reach, digest glow on capture) that bud into colonies following microfauna booms and deposit hardened thecate resting cysts.
 
 ---
 
-## 6. Stability & Emergency Dormant Seed Bank
+## 6. Physical Resting-Stage Propagule Bank & True Extinction
 
-Instead of artificially propping up populations at high floors, dormant resting stages (rhizomes, snail eggs, shrimp juveniles, ostracod ephippia, *Hydra* cysts) act strictly as an **emergency rescue** when a genuine bust drives a guild to `0` (or `< 2` for plants/microfauna) and environmental conditions recover:
+There are **zero infinite magic spawners** or `if (active == 0)` safety timers anywhere in the simulation. Instead, resilience comes from **real, finite, visibly rendered resting stages** (`Propagule`, `MAX_PROPAGULES = 200` with fair per-kind pool share) deposited by living organisms and backed by a modest initial pond-mud seed bank at tank setup:
 
-| Guild | Triggers when active | Wait time | Environmental gate |
-|---|---:|---:|---|
-| Rooted plants | `< 2` | `90 s` | `ambient_light > 0.18` |
-| Duckweed | `== 0` | `120 s` | `ambient_light > 0.25` |
-| Detritus worms | `== 0` | `110 s` | `avg_detritus > 0.20` |
-| Snails | `== 0` | `120 s` | `avg_biofilm > 0.12` |
-| Dwarf shrimp | `== 0` | `150 s` | `avg_o2 > 0.50` and `avg_ammonia < 0.20` |
-| Microfauna | `< 2` | `85 s` | `avg_water_algae > 0.025` or `avg_detritus > 0.25` |
-| *Hydra* | `== 0` | `140 s` | `microfauna >= 22 * area_scale` |
+| Resting stage | Deposited by | Visual depiction | Germination / hatch cue | Finite viability |
+|---|---|---|---|---|
+| **Buried rhizomes / seeds** (`PROP_RHIZOME_VAL`, `PROP_RHIZOME_STEM`) | Senescing/dying mature rooted plants (`70%` chance if `age > 900 s`) | Subtle pale-olive 2 px nodule in substrate | Sunlight reaches bare sand (`light > 0.22`), local `NO3 > 0.14`, open spacing (`>= 8.5 px`) | `22,000–54,000 s` (~`6–15 h`) |
+| **Duckweed turions** (`PROP_TURION`) | Stressed/senescing duckweed fronds (`65%` chance if `age > 240 s`) | Dark-emerald 2 px bud sinking to sand; floats visibly upward with a faint gas glint when buoyant | Surface `light > 0.34`, upper-column nutrients (`eff_n > 0.10`), open surface (`>= 7.5 px`) | `22,000–56,000 s` (~`6–16 h`) |
+| **Worm egg cocoons** (`PROP_WORM_COCOON`) | Mature & aging detritus worms | Tiny warm-amber 2 px oval buried in deep soil | Local/burrow `detritus > 0.22` and `O2 > 0.22` (bet-hedging dormancy `400–3600 s`) | `24,000–60,000 s` (~`7–17 h`) |
+| **Microfauna ephippia** (`PROP_EPHIPPIUM`) | Mature & dying ostracods/copepods | Pearly-tan speck settling onto upper sand | Mid-water `O2 > 0.34` and algal bloom cue (`water_algae > 0.068`, or sunlit `> 0.045`; bet-hedging dormancy `400–3600 s`) | `24,000–56,000 s` (~`7–16 h`) |
+| ***Hydra* resting cysts** (`PROP_HYDRA_CYST`) | Mature & stressed/aging *Hydra* polyps | Pale-sage speck on sand | Mid-water `O2 > 0.38`, `NH3 < 0.28`, and live microfauna prey within `55 px` (bet-hedging dormancy `500–3800 s`) | `26,000–64,000 s` (~`7–18 h`) |
+
+- **Behavioral survival instead of magic eggs for snails & shrimp:** Just like real aquariums, snails and dwarf shrimp have no dormant sand-buried cysts—they weather lean spells through real **snail estivation** + slowed egg clutches and **shrimp hiding refugia** + berried egg broods.
+- **True local extinction & optional aquarist restocking:** Every propagule ages and eventually decays back to `detritus` (`+0.03`) if conditions stay hostile past its finite viability window. Under normal diurnal and seasonal light cycles, all 8 guilds self-sustain indefinitely; under prolonged extreme darkness or catastrophic collapse, guilds can genuinely go extinct. If you ever want to play aquarist and reintroduce a founder cohort into an existing persistent tank, pass `--restock <guild>` (`plants|duckweed|worms|snails|shrimp|micro|hydra|all`).
 
 ---
 
@@ -228,7 +230,7 @@ You can inspect these transitions directly with:
 
 ### Offline & suspend catch-up
 
-When persistence is enabled (default in `--wallpaper` mode, opt-in via `--persist` / `--state` in windowed mode), [src/state.c](src/state.c) saves the complete tank state atomically (`tmp` + `fsync` + `rename`) as a human-readable sectioned text file (`~56 KB`, ~450 lines) containing the substrate contour, pebbles, all four chemistry grid maps, the `80×45` glass biofilm map, and every active organism.
+When persistence is enabled (default in `--wallpaper` mode, opt-in via `--persist` / `--state` in windowed mode), [src/state.c](src/state.c) saves the complete tank state (`deskarium_state 3`, seamlessly loading/upgrading older `v1`/`v2` saves) atomically (`tmp` + `fsync` + `rename`) as a human-readable sectioned text file containing the substrate contour, pebbles, all six chemistry grid maps, the front-glass biofilm map, every active organism (including snail estivation and shrimp hiding/berried state), and every active resting propagule.
 
 Across both reboots (`saved_unix` $\to$ `now`) and in-process system suspend/resume (detected when wall-clock time jumps $\ge 30\text{ s}$ between frames):
 - `state_catchup` advances the tank across the missed interval (capped at `--max-catchup`, default `24 h`) in 60-second solar chunks using `sim_step_coarse(..., max_substep = 2.0f)` (~`0.7 s` real time for an 8-hour overnight sleep).

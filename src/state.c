@@ -106,11 +106,6 @@ bool state_save(const char *path, const Sim *sim, int64_t saved_unix_time) {
     fprintf(f, "weather %.4f %.4f %.2f %.2f\n",
             (double)sim->weather_cloud, (double)sim->weather_target,
             (double)sim->weather_timer, (double)sim->soil_pulse_timer);
-    fprintf(f, "dormant %.3f %.3f %.3f %.3f %.3f %.3f %.3f\n",
-            (double)sim->dormant_plant, (double)sim->dormant_duckweed,
-            (double)sim->dormant_worm, (double)sim->dormant_snail,
-            (double)sim->dormant_shrimp, (double)sim->dormant_micro,
-            (double)sim->dormant_hydra);
 
     fprintf(f, "\n[substrate]\n");
     fprintf(f, "# col <start_x> followed by up to 8 pairs of (substrate_y, strata_offset)\n");
@@ -179,15 +174,15 @@ bool state_save(const char *path, const Sim *sim, int64_t saved_unix_time) {
                 (double)w->age, (double)w->max_age);
     }
 
-    fprintf(f, "# snail x y vx vy heading energy size egg_timer on_glass shell_tint age max_age\n");
+    fprintf(f, "# snail x y vx vy heading energy size egg_timer on_glass shell_tint age max_age estivating\n");
     for (int i = 0; i < MAX_SNAILS; i++) {
         const Snail *sn = &sim->snails[i];
         if (!sn->active) continue;
-        fprintf(f, "snail %.2f %.2f %.3f %.3f %.4f %.4f %.3f %.2f %d %u %.1f %.1f\n",
+        fprintf(f, "snail %.2f %.2f %.3f %.3f %.4f %.4f %.3f %.2f %d %u %.1f %.1f %d\n",
                 (double)sn->x, (double)sn->y, (double)sn->vx, (double)sn->vy,
                 (double)sn->heading, (double)sn->energy, (double)sn->size,
                 (double)sn->egg_timer, sn->on_glass ? 1 : 0, (unsigned)sn->shell_tint,
-                (double)sn->age, (double)sn->max_age);
+                (double)sn->age, (double)sn->max_age, sn->estivating ? 1 : 0);
     }
 
     fprintf(f, "# eggs x y timer count\n");
@@ -198,15 +193,16 @@ bool state_save(const char *path, const Sim *sim, int64_t saved_unix_time) {
                 (double)e->x, (double)e->y, (double)e->timer, (unsigned)e->count);
     }
 
-    fprintf(f, "# shrimp x y vx vy energy state_timer anim_phase facing swimming tint size age max_age\n");
+    fprintf(f, "# shrimp x y vx vy energy state_timer anim_phase facing swimming tint size age max_age berried_timer hiding\n");
     for (int i = 0; i < MAX_SHRIMP; i++) {
         const Shrimp *sh = &sim->shrimp[i];
         if (!sh->active) continue;
-        fprintf(f, "shrimp %.2f %.2f %.3f %.3f %.4f %.2f %.3f %d %d %u %.3f %.1f %.1f\n",
+        fprintf(f, "shrimp %.2f %.2f %.3f %.3f %.4f %.2f %.3f %d %d %u %.3f %.1f %.1f %.1f %d\n",
                 (double)sh->x, (double)sh->y, (double)sh->vx, (double)sh->vy,
                 (double)sh->energy, (double)sh->state_timer, (double)sh->anim_phase,
                 (int)sh->facing, sh->swimming ? 1 : 0, (unsigned)sh->tint,
-                (double)sh->size, (double)sh->age, (double)sh->max_age);
+                (double)sh->size, (double)sh->age, (double)sh->max_age,
+                (double)sh->berried_timer, sh->hiding ? 1 : 0);
     }
 
     fprintf(f, "# micro kind x y vx vy energy hop_timer age max_age\n");
@@ -243,6 +239,16 @@ bool state_save(const char *path, const Sim *sim, int64_t saved_unix_time) {
         if (!m->active) continue;
         fprintf(f, "mote %.2f %.2f %.3f %.3f %.3f\n",
                 (double)m->x, (double)m->y, (double)m->vx, (double)m->vy, (double)m->alpha);
+    }
+
+    fprintf(f, "# propagule kind x y vy age max_age min_dormancy rising\n");
+    for (int i = 0; i < MAX_PROPAGULES; i++) {
+        const Propagule *pr = &sim->propagules[i];
+        if (!pr->active) continue;
+        fprintf(f, "propagule %d %.2f %.2f %.3f %.1f %.1f %.1f %d\n",
+                (int)pr->kind, (double)pr->x, (double)pr->y, (double)pr->vy,
+                (double)pr->age, (double)pr->max_age, (double)pr->min_dormancy,
+                pr->rising ? 1 : 0);
     }
 
     bool ok = (fflush(f) == 0) && (fsync(fileno(f)) == 0);
@@ -298,6 +304,7 @@ static void init_empty_sized(Sim *tmp, int w, int h, int wl) {
     memset(tmp->hydra, 0, sizeof(tmp->hydra));
     memset(tmp->bubbles, 0, sizeof(tmp->bubbles));
     memset(tmp->motes, 0, sizeof(tmp->motes));
+    memset(tmp->propagules, 0, sizeof(tmp->propagules));
 }
 
 bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
@@ -323,11 +330,10 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
     float ambient_light = 0.65f;
     float season_temp = 0.5f;
     float w_cloud = 0.15f, w_target = 0.15f, w_timer = 1200.0f, s_timer = 180.0f;
-    float dorm[7] = {0};
 
     ParseSection sec = SEC_HEADER;
     int n_pebble = 0, n_dw = 0, n_worm = 0, n_snail = 0, n_egg = 0;
-    int n_shrimp = 0, n_micro = 0, n_hydra = 0, n_bubble = 0, n_mote = 0;
+    int n_shrimp = 0, n_micro = 0, n_hydra = 0, n_bubble = 0, n_mote = 0, n_prop = 0;
     int sub_cols_loaded = 0;
 
     char line[8192];
@@ -346,13 +352,6 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
                 tmp->weather_target = w_target;
                 tmp->weather_timer = w_timer;
                 tmp->soil_pulse_timer = s_timer;
-                tmp->dormant_plant    = dorm[0];
-                tmp->dormant_duckweed = dorm[1];
-                tmp->dormant_worm     = dorm[2];
-                tmp->dormant_snail    = dorm[3];
-                tmp->dormant_shrimp   = dorm[4];
-                tmp->dormant_micro    = dorm[5];
-                tmp->dormant_hydra    = dorm[6];
                 fields_ready = true;
             }
             if (strncmp(p, "[substrate]", 11) == 0) sec = SEC_SUBSTRATE;
@@ -397,10 +396,8 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
                 /* parsed */
             } else if (sscanf(p, "weather %f %f %f %f", &w_cloud, &w_target, &w_timer, &s_timer) == 4) {
                 /* parsed */
-            } else if (sscanf(p, "dormant %f %f %f %f %f %f %f",
-                              &dorm[0], &dorm[1], &dorm[2], &dorm[3],
-                              &dorm[4], &dorm[5], &dorm[6]) == 7) {
-                /* parsed */
+            } else if (strncmp(p, "dormant ", 8) == 0) {
+                /* Legacy v1/v2 dormant timers ignored in v3 */
             }
         } else if (!fields_ready) {
             continue;
@@ -508,16 +505,17 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
                 }
             } else if (strncmp(p, "snail ", 6) == 0 && n_snail < MAX_SNAILS) {
                 Snail *sn = &tmp->snails[n_snail];
-                int og = 1;
+                int og = 1, est = 0;
                 unsigned tint = 0;
                 sn->age = 500.0f;
                 sn->max_age = 4200.0f;
-                if (sscanf(p + 6, "%f %f %f %f %f %f %f %f %d %u %f %f",
+                if (sscanf(p + 6, "%f %f %f %f %f %f %f %f %d %u %f %f %d",
                            &sn->x, &sn->y, &sn->vx, &sn->vy, &sn->heading,
                            &sn->energy, &sn->size, &sn->egg_timer, &og, &tint,
-                           &sn->age, &sn->max_age) >= 10) {
+                           &sn->age, &sn->max_age, &est) >= 10) {
                     sn->active = true;
                     sn->on_glass = (og != 0);
+                    sn->estivating = (est != 0);
                     sn->shell_tint = (uint8_t)tint;
                     n_snail++;
                 }
@@ -531,18 +529,20 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
                 }
             } else if (strncmp(p, "shrimp ", 7) == 0 && n_shrimp < MAX_SHRIMP) {
                 Shrimp *sh = &tmp->shrimp[n_shrimp];
-                int fac = 1, swm = 0;
+                int fac = 1, swm = 0, hid = 0;
                 unsigned tint = 0;
                 sh->size = 0.95f;
                 sh->age = 600.0f;
                 sh->max_age = 5000.0f;
-                if (sscanf(p + 7, "%f %f %f %f %f %f %f %d %d %u %f %f %f",
+                sh->berried_timer = 0.0f;
+                if (sscanf(p + 7, "%f %f %f %f %f %f %f %d %d %u %f %f %f %f %d",
                            &sh->x, &sh->y, &sh->vx, &sh->vy, &sh->energy,
                            &sh->state_timer, &sh->anim_phase, &fac, &swm, &tint,
-                           &sh->size, &sh->age, &sh->max_age) >= 10) {
+                           &sh->size, &sh->age, &sh->max_age, &sh->berried_timer, &hid) >= 10) {
                     sh->active = true;
                     sh->facing = (fac < 0) ? -1 : 1;
                     sh->swimming = (swm != 0);
+                    sh->hiding = (hid != 0);
                     sh->tint = (uint8_t)tint;
                     n_shrimp++;
                 }
@@ -585,6 +585,19 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
                     m->active = true;
                     n_mote++;
                 }
+            } else if (strncmp(p, "propagule ", 10) == 0 && n_prop < MAX_PROPAGULES) {
+                Propagule *pr = &tmp->propagules[n_prop];
+                int kind = 0, ris = 0;
+                if (sscanf(p + 10, "%d %f %f %f %f %f %f %d",
+                           &kind, &pr->x, &pr->y, &pr->vy,
+                           &pr->age, &pr->max_age, &pr->min_dormancy, &ris) >= 7) {
+                    if (kind >= PROP_RHIZOME_VAL && kind <= PROP_HYDRA_CYST) {
+                        pr->active = true;
+                        pr->kind = (PropaguleKind)kind;
+                        pr->rising = (ris != 0);
+                        n_prop++;
+                    }
+                }
             }
         }
     }
@@ -599,6 +612,32 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
     }
 
     tmp->num_pebbles = n_pebble;
+
+    /* Upgrade legacy v1/v2 saves with a modest natural pond-mud seed bank */
+    if (version < 3 && n_prop == 0) {
+        const PropaguleKind kinds[6] = {
+            PROP_RHIZOME_VAL, PROP_RHIZOME_STEM, PROP_TURION,
+            PROP_WORM_COCOON, PROP_EPHIPPIUM, PROP_HYDRA_CYST
+        };
+        const float max_ages[6] = { 180000.0f, 180000.0f, 150000.0f, 120000.0f, 160000.0f, 110000.0f };
+        for (int k = 0; k < 6; k++) {
+            for (int c = 0; c < 3 && n_prop < MAX_PROPAGULES; c++) {
+                Propagule *pr = &tmp->propagules[n_prop++];
+                float px = 14.0f + (float)((k * 43 + c * 79) % (tmp->width - 28));
+                float sy = sim_substrate_y_at(tmp, px);
+                pr->active = true;
+                pr->kind = kinds[k];
+                pr->x = px;
+                pr->y = (kinds[k] <= PROP_RHIZOME_STEM || kinds[k] == PROP_WORM_COCOON)
+                        ? sy + 3.0f + (float)(c * 2) : sy + 0.3f;
+                pr->vy = 0.0f;
+                pr->age = 0.0f;
+                pr->max_age = max_ages[k];
+                pr->min_dormancy = 90.0f;
+                pr->rising = false;
+            }
+        }
+    }
 
     if (n_mote == 0) {
         for (int i = 0; i < 48 && i < MAX_MOTES; i++) {

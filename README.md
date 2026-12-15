@@ -7,7 +7,7 @@ A lightweight, native C + SDL3 + Wayland (`wlr-layer-shell`) dynamic desktop bac
 - **Closed-ecosystem simulation (dynamic virtual pixel tank)** — adapts to the exact aspect ratio of your window or monitor at a fixed pixel size (`120..640 × 90..420` virtual px, with carrying capacities scaling naturally to tank area); see [ECOLOGY.md](ECOLOGY.md) for a full breakdown of the chemistry, light attenuation, trophic interactions, and stability mechanics:
   - **2D water & substrate chemistry:** light attenuation with depth, drifting duckweed rafts, and overcast weather; dissolved $\text{O}_2$; **two-stage nitrogen cycle (`detritus -> ammonia -> nitrate`)** via lagged aerobic nitrifying bacteria; occasional deep soil nutrient/gas bubbles; suspended microalgae; and a finer front-glass biofilm grid.
   - **Primary producers:** rooted *Vallisneria* ribbon grass and leafy stem plants (with visible roots, canopy shading, $\text{O}_2$ pearling, natural senescence/yellowing, and runner succession), cohesive drifting duckweed rafts, suspended microalgae, and glass biofilm.
-  - **Cleanup crew, grazers & micro-predators:** detritus worms, glass-grazing snails + egg clutches + tiny hatchlings, ammonia-sensitive dwarf shrimp (juveniles $\to$ adults), darting ostracods/copepods, and sessile *Hydra* polyps—all with finite lifespans, loosened carrying capacities for natural boom-and-bust waves, and emergency dormant resting stages.
+  - **Cleanup crew, grazers & micro-predators:** detritus worms, glass-grazing snails (with shell-retracted estivation, egg clutches, and tiny hatchlings), ammonia-sensitive dwarf shrimp (with plant-cover hiding, visible golden berried eggs, and juveniles $\to$ adults), darting ostracods/copepods, and sessile *Hydra* polyps—all with finite lifespans, **zero artificial soft population caps**, and **zero infinite magic spawners** (resilience comes from real, finite, visibly rendered resting stages: buried plant rhizomes, sinking/buoyant duckweed turions, soil worm cocoons, microfauna ephippia, and *Hydra* cysts, so true local extinction is possible under prolonged extreme stress).
 - **Diurnal/seasonal solar & screen-brightness light blending:** combines real local time-of-day and seasonal solar elevation/photoperiod (`--lat`, `--solar-blend`) with `/sys/class/backlight/*/brightness`—sweeping underwater sunbeams from morning to dusk, warming dawn/dusk twilight, shifting into a serene moonlit indigo palette at night, and applying gentle $Q_{10}$ seasonal metabolic pacing.
 - **Persistent human-readable state & sleep catch-up:** enabled by default in `--wallpaper` mode (`$XDG_STATE_HOME/deskarium/tank.state`, falling back to `~/.local/state/deskarium/tank.state`) and opt-in for windowed mode (`--persist` / `--state PATH`). Saves atomically every 5 minutes and on clean exit, and fast-forwards offline/suspended intervals through the real solar curve with the screen treated as off.
 - **Two display backends:**
@@ -59,6 +59,9 @@ Persistence is on by default in `--wallpaper` mode (off by default in windowed m
 
 # Start a fresh wallpaper tank (overwriting saved state)
 ./deskarium --wallpaper --reset
+
+# Manually restock a guild that went locally extinct in a persistent tank
+./deskarium --wallpaper --restock shrimp
 
 # Disable persistence or offline catch-up
 ./deskarium --wallpaper --no-save

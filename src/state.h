@@ -8,7 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define DESKARIUM_STATE_VERSION 2
+#define DESKARIUM_STATE_VERSION 3
 
 /* Resolve default XDG state path (~/.local/state/deskarium/tank.state).
  * Returns true on success. */

@@ -16,18 +16,19 @@
 #define GRID_CELL 8
 #define BIO_CELL  4
 
-/* Hard upper array limits (loosened so food, shading, predation, and senescence drive dynamics) */
-#define MAX_PLANTS     128
+/* Hard memory-safety array limits (population regulation is 100% emergent—no soft caps) */
+#define MAX_PLANTS     160
 #define MAX_DUCKWEED   160
-#define MAX_WORMS      96
-#define MAX_SNAILS     64
-#define MAX_EGGS       40
-#define MAX_SHRIMP     48
-#define MAX_MICROFAUNA 240
-#define MAX_HYDRA      40
+#define MAX_WORMS      160
+#define MAX_SNAILS     128
+#define MAX_EGGS       64
+#define MAX_SHRIMP     96
+#define MAX_MICROFAUNA 320
+#define MAX_HYDRA      64
 #define MAX_BUBBLES    160
 #define MAX_MOTES      96
 #define MAX_PEBBLES    96
+#define MAX_PROPAGULES 200
 
 typedef enum {
     PLANT_VAL = 0,   /* Ribbon-like Vallisneria grass */
@@ -88,6 +89,7 @@ typedef struct {
     float max_age;
     float egg_timer;
     bool on_glass;     /* True = visibly crawling on front glass pane */
+    bool estivating;   /* Retracted into shell at low metabolism during scarcity/stress */
     uint8_t shell_tint;
 } Snail;
 
@@ -111,8 +113,10 @@ typedef struct {
     float max_age;
     float state_timer;
     float anim_phase;
+    float berried_timer; /* >0 while carrying visible eggs under abdomen */
     int8_t facing;     /* -1 left, +1 right */
     bool swimming;
+    bool hiding;       /* Low-metabolism refuge tucked near plants during stress */
     uint8_t tint;      /* 0=wild translucent, 1=amber, 2=cherry blush */
 } Shrimp;
 
@@ -168,6 +172,27 @@ typedef struct {
     float alpha;
 } Mote;
 
+typedef enum {
+    PROP_RHIZOME_VAL  = 0, /* Buried Vallisneria rhizome/seed */
+    PROP_RHIZOME_STEM = 1, /* Buried stem-plant seed/nodule */
+    PROP_TURION       = 2, /* Sinking duckweed turion (floats back up to sprout) */
+    PROP_WORM_COCOON  = 3, /* Soil-buried detritus worm egg cocoon */
+    PROP_EPHIPPIUM    = 4, /* Microfauna resting egg / ephippium */
+    PROP_HYDRA_CYST   = 5  /* Hardened thecate Hydra resting cyst */
+} PropaguleKind;
+
+typedef struct {
+    bool active;
+    PropaguleKind kind;
+    float x;
+    float y;
+    float vy;
+    float age;
+    float max_age;      /* Finite viability before decaying back to detritus */
+    float min_dormancy; /* Obligate resting duration before germination cues apply */
+    bool rising;        /* True when a buoyant duckweed turion is ascending */
+} Propagule;
+
 typedef struct {
     float x;
     float y;
@@ -203,6 +228,7 @@ typedef struct {
     int microfauna;
     int hydra;
     int bubbles;
+    int propagules;
 } SimStats;
 
 typedef struct {
@@ -246,15 +272,7 @@ typedef struct {
     Bubble bubbles[MAX_BUBBLES];
     Mote motes[MAX_MOTES];
     Pebble pebbles[MAX_PEBBLES];
-
-    /* Dormant resting-stage emergency recovery timers (seconds) */
-    float dormant_plant;
-    float dormant_duckweed;
-    float dormant_worm;
-    float dormant_snail;
-    float dormant_shrimp;
-    float dormant_micro;
-    float dormant_hydra;
+    Propagule propagules[MAX_PROPAGULES];
 
     SimStats stats;
 } Sim;
@@ -267,6 +285,10 @@ void sim_init(Sim *s, uint64_t seed);
 void sim_init_sized(Sim *s, int width, int height, uint64_t seed);
 bool sim_resize(Sim *s, int new_w, int new_h);
 void sim_destroy(Sim *s);
+
+/* Optional manual aquarist restock of a founder cohort ("plants", "duckweed",
+ * "worms", "snails", "shrimp", "micro", "hydra", or "all"). Returns count added. */
+int sim_restock(Sim *s, const char *guild);
 
 void sim_step(Sim *s, float dt, float ambient_light, float season_temp);
 void sim_step_coarse(Sim *s, float dt, float ambient_light, float season_temp, float max_substep);
