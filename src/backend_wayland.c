@@ -38,12 +38,18 @@ typedef struct {
 
     struct wl_surface *surface;
     struct zwlr_layer_surface_v1 *layer_surface;
+    struct wl_callback *frame_cb;
     uint32_t width;
     uint32_t height;
     bool configured;
     bool closed;
+    bool frame_pending;
 
     ShmBuf bufs[2];
+
+    /* Cached X-lookup map for fast nearest-neighbor upscaling */
+    int *xmap;
+    int xmap_dw, xmap_dh, xmap_sw, xmap_sh;
 } OutputSlot;
 
 struct WlState {
@@ -147,8 +153,8 @@ static bool shmbuf_ensure(struct wl_shm *shm, ShmBuf *b, int w, int h) {
     return true;
 }
 
-/* Crisp nearest-neighbor aspect-preserving cover upscale (fills output with zero black bars) */
-static void blit_cover_nearest(uint32_t *dst, int dw, int dh,
+/* Crisp nearest-neighbor aspect-preserving cover upscale (cached xmap + row memcpy reuse) */
+static void blit_cover_nearest(OutputSlot *slot, uint32_t *dst, int dw, int dh,
                                const uint32_t *src, int sw, int sh) {
     float scale_x = (float)dw / (float)sw;
     float scale_y = (float)dh / (float)sh;
@@ -158,30 +164,62 @@ static void blit_cover_nearest(uint32_t *dst, int dw, int dh,
     float vis_sh = (float)dh / scale;
     float ox = ((float)sw - vis_sw) * 0.5f;
     float oy = ((float)sh - vis_sh) * 0.5f;
+    float inv_scale = 1.0f / scale;
 
-    /* Precompute X source indices */
-    int *xmap = malloc((size_t)dw * sizeof(int));
-    if (!xmap) return;
-    for (int x = 0; x < dw; x++) {
-        int sx = (int)floorf(ox + ((float)x + 0.5f) / scale);
-        if (sx < 0) sx = 0;
-        if (sx >= sw) sx = sw - 1;
-        xmap[x] = sx;
-    }
-
-    for (int y = 0; y < dh; y++) {
-        int sy = (int)floorf(oy + ((float)y + 0.5f) / scale);
-        if (sy < 0) sy = 0;
-        if (sy >= sh) sy = sh - 1;
-        const uint32_t *srow = src + sy * sw;
-        uint32_t *drow = dst + y * dw;
+    if (!slot->xmap || slot->xmap_dw != dw || slot->xmap_dh != dh ||
+        slot->xmap_sw != sw || slot->xmap_sh != sh) {
+        int *new_map = realloc(slot->xmap, (size_t)dw * sizeof(int));
+        if (!new_map) return;
+        slot->xmap = new_map;
+        slot->xmap_dw = dw;
+        slot->xmap_dh = dh;
+        slot->xmap_sw = sw;
+        slot->xmap_sh = sh;
         for (int x = 0; x < dw; x++) {
-            drow[x] = srow[xmap[x]];
+            int sx = (int)floorf(ox + ((float)x + 0.5f) * inv_scale);
+            if (sx < 0) sx = 0;
+            if (sx >= sw) sx = sw - 1;
+            slot->xmap[x] = sx;
         }
     }
 
-    free(xmap);
+    const int *xmap = slot->xmap;
+    size_t row_bytes = (size_t)dw * sizeof(uint32_t);
+    int prev_sy = -1;
+    const uint32_t *prev_drow = NULL;
+
+    for (int y = 0; y < dh; y++) {
+        int sy = (int)floorf(oy + ((float)y + 0.5f) * inv_scale);
+        if (sy < 0) sy = 0;
+        if (sy >= sh) sy = sh - 1;
+        uint32_t *drow = dst + (size_t)y * (size_t)dw;
+        if (sy == prev_sy && prev_drow) {
+            memcpy(drow, prev_drow, row_bytes);
+        } else {
+            const uint32_t *srow = src + (size_t)sy * (size_t)sw;
+            for (int x = 0; x < dw; x++) {
+                drow[x] = srow[xmap[x]];
+            }
+            prev_sy = sy;
+            prev_drow = drow;
+        }
+    }
 }
+
+/* --- Wayland frame callback (gates rendering when compositor occludes wallpaper) --- */
+static void frame_done(void *data, struct wl_callback *cb, uint32_t time_ms) {
+    (void)time_ms;
+    OutputSlot *slot = (OutputSlot *)data;
+    if (slot->frame_cb == cb) {
+        slot->frame_cb = NULL;
+    }
+    wl_callback_destroy(cb);
+    slot->frame_pending = false;
+}
+
+static const struct wl_callback_listener frame_listener = {
+    .done = frame_done,
+};
 
 /* --- Layer surface lifecycle --- */
 static void layer_configure(void *data, struct zwlr_layer_surface_v1 *ls,
@@ -189,9 +227,15 @@ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *ls,
     OutputSlot *slot = (OutputSlot *)data;
     zwlr_layer_surface_v1_ack_configure(ls, serial);
     if (width > 0 && height > 0) {
+        bool resized = (slot->width != width || slot->height != height);
         slot->width = width;
         slot->height = height;
         slot->configured = true;
+        if (resized && slot->frame_cb) {
+            wl_callback_destroy(slot->frame_cb);
+            slot->frame_cb = NULL;
+            slot->frame_pending = false;
+        }
     }
 }
 
@@ -207,8 +251,16 @@ static const struct zwlr_layer_surface_v1_listener layer_listener = {
 };
 
 static void destroy_output_surface(OutputSlot *slot) {
+    if (slot->frame_cb) {
+        wl_callback_destroy(slot->frame_cb);
+        slot->frame_cb = NULL;
+    }
+    slot->frame_pending = false;
     shmbuf_destroy(&slot->bufs[0]);
     shmbuf_destroy(&slot->bufs[1]);
+    free(slot->xmap);
+    slot->xmap = NULL;
+    slot->xmap_dw = slot->xmap_dh = slot->xmap_sw = slot->xmap_sh = 0;
     if (slot->layer_surface) {
         zwlr_layer_surface_v1_destroy(slot->layer_surface);
         slot->layer_surface = NULL;
@@ -407,8 +459,10 @@ int run_wayland_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, con
 
     int target_fps = (cfg->fps > 0) ? cfg->fps : 15;
     double frame_period = 1.0 / (double)target_fps;
+    const double occluded_sim_period = 0.5; /* 2 Hz sim-only heartbeat while occluded */
     double last_time = now_monotonic();
     double next_frame = last_time;
+    double next_sim = last_time;
     int64_t last_wall = (int64_t)time(NULL);
     double autosave_accum = 0.0;
 
@@ -429,10 +483,20 @@ int run_wayland_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, con
             break;
         }
 
+        bool any_ready = false;
+        for (int i = 0; i < st.num_outputs; i++) {
+            OutputSlot *slot = &st.outputs[i];
+            if (slot->active && slot->configured && !slot->closed && !slot->frame_pending) {
+                any_ready = true;
+                break;
+            }
+        }
+
         double now = now_monotonic();
-        int timeout_ms = (int)((next_frame - now) * 1000.0);
+        double wake_at = any_ready ? next_frame : next_sim;
+        int timeout_ms = (int)ceil((wake_at - now) * 1000.0);
         if (timeout_ms < 0) timeout_ms = 0;
-        if (timeout_ms > 200) timeout_ms = 200;
+        if (timeout_ms > 500) timeout_ms = 500;
 
         struct pollfd pfd = { .fd = wl_fd, .events = POLLIN };
         int ret = poll(&pfd, 1, timeout_ms);
@@ -443,16 +507,31 @@ int run_wayland_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, con
             wl_display_cancel_read(st.display);
         }
 
+        /* Re-check readiness in case frame.done arrived during poll() */
+        any_ready = false;
+        for (int i = 0; i < st.num_outputs; i++) {
+            OutputSlot *slot = &st.outputs[i];
+            if (slot->active && slot->configured && !slot->closed && !slot->frame_pending) {
+                any_ready = true;
+                break;
+            }
+        }
+
         now = now_monotonic();
-        if (now < next_frame) {
+        bool do_render = any_ready && (now >= next_frame);
+        bool do_sim = do_render || (now >= next_sim);
+        if (!do_sim) {
             continue;
         }
 
         double dt_real = now - last_time;
         last_time = now;
-        if (dt_real > 0.5) dt_real = 0.5;
+        if (dt_real > 2.0) dt_real = 2.0;
         if (dt_real < 0.001) dt_real = 0.001;
-        next_frame = now + frame_period;
+        next_sim = now + occluded_sim_period;
+        if (do_render) {
+            next_frame = now + frame_period;
+        }
 
         /* Detect system suspend/resume while running in background */
         int64_t now_wall = (int64_t)time(NULL);
@@ -499,13 +578,17 @@ int run_wayland_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, con
             }
         }
 
+        if (!do_render) {
+            continue;
+        }
+
         if (fb_w == sim->width && fb_h == sim->height) {
             render_tank(fb, sim, bs, &lc->state, &opt);
         }
 
         for (int i = 0; i < st.num_outputs; i++) {
             OutputSlot *slot = &st.outputs[i];
-            if (!slot->active || !slot->configured || slot->closed) continue;
+            if (!slot->active || !slot->configured || slot->closed || slot->frame_pending) continue;
 
             ShmBuf *buf = NULL;
             if (!slot->bufs[0].busy) buf = &slot->bufs[0];
@@ -516,8 +599,15 @@ int run_wayland_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, con
                 continue;
             }
 
-            blit_cover_nearest(buf->data, buf->width, buf->height, fb, fb_w, fb_h);
+            blit_cover_nearest(slot, buf->data, buf->width, buf->height, fb, fb_w, fb_h);
             buf->busy = true;
+
+            slot->frame_cb = wl_surface_frame(slot->surface);
+            if (slot->frame_cb) {
+                wl_callback_add_listener(slot->frame_cb, &frame_listener, slot);
+                slot->frame_pending = true;
+            }
+
             wl_surface_attach(slot->surface, buf->buffer, 0, 0);
             wl_surface_damage_buffer(slot->surface, 0, 0, buf->width, buf->height);
             wl_surface_commit(slot->surface);

@@ -77,37 +77,6 @@ static void draw_line_blend(uint32_t *fb, int w, int h,
     }
 }
 
-static float sample_biofilm(const Sim *s, float x, float y) {
-    float fx = x / (float)BIO_CELL - 0.5f;
-    float fy = y / (float)BIO_CELL - 0.5f;
-    int x0 = (int)floorf(fx);
-    int y0 = (int)floorf(fy);
-    float tx = fx - (float)x0;
-    float ty = fy - (float)y0;
-    int x1 = x0 + 1;
-    int y1 = y0 + 1;
-    if (x0 < 0) x0 = 0; else if (x0 >= s->bio_w) x0 = s->bio_w - 1;
-    if (x1 < 0) x1 = 0; else if (x1 >= s->bio_w) x1 = s->bio_w - 1;
-    if (y0 < 0) y0 = 0; else if (y0 >= s->bio_h) y0 = s->bio_h - 1;
-    if (y1 < 0) y1 = 0; else if (y1 >= s->bio_h) y1 = s->bio_h - 1;
-
-    float v00 = s->biofilm[y0 * s->bio_w + x0];
-    float v10 = s->biofilm[y0 * s->bio_w + x1];
-    float v01 = s->biofilm[y1 * s->bio_w + x0];
-    float v11 = s->biofilm[y1 * s->bio_w + x1];
-    float v0 = v00 + (v10 - v00) * tx;
-    float v1 = v01 + (v11 - v01) * tx;
-    return v0 + (v1 - v0) * ty;
-}
-
-static float sample_water_algae(const Sim *s, int x, int y) {
-    int gx = x / GRID_CELL;
-    int gy = y / GRID_CELL;
-    if (gx < 0) gx = 0; else if (gx >= s->grid_w) gx = s->grid_w - 1;
-    if (gy < 0) gy = 0; else if (gy >= s->grid_h) gy = s->grid_h - 1;
-    return s->grid[gy * s->grid_w + gx].water_algae;
-}
-
 static float waterline_at(const Sim *s, int x) {
     float t = (float)s->sim_time;
     return (float)s->waterline_y
@@ -125,8 +94,22 @@ static float sample_surface_shade(const Sim *s, float x) {
     return s->surface_shade[x0] * (1.0f - tx) + s->surface_shade[x1] * tx;
 }
 
+/* Precomputed depth^0.85 lookup table (eliminates per-pixel powf) */
+static float g_depth_pow_lut[257];
+static bool  g_depth_pow_ready = false;
+
+static void ensure_depth_pow_lut(void) {
+    if (g_depth_pow_ready) return;
+    for (int i = 0; i <= 256; i++) {
+        g_depth_pow_lut[i] = powf((float)i / 256.0f, 0.85f);
+    }
+    g_depth_pow_ready = true;
+}
+
 /* --- 1. Air gap, water column gradient, and diurnal/seasonal light shafts --- */
 static void render_water_and_air(uint32_t *fb, const Sim *s, const LightState *ls) {
+    ensure_depth_pow_lut();
+
     int W = s->width, H = s->height;
     float L = clampf(s->ambient_light, 0.08f, 1.0f);
     float slant = ls ? ls->sun_slant : -0.28f;
@@ -136,69 +119,132 @@ static void render_water_and_air(uint32_t *fb, const Sim *s, const LightState *l
     float cloud = ls ? ls->cloud_cover : s->weather_cloud;
     float t = (float)s->sim_time;
 
+    /* Per-column precomputation (waterline, substrate, shade, caustic horizontal wave) */
+    int   wl_arr[MAX_TANK_W];
+    int   sub_arr[MAX_TANK_W];
+    float inv_h_arr[MAX_TANK_W];
+    float shade_arr[MAX_TANK_W];
+    float caustic_x[MAX_TANK_W];
+
+    float caustic_amp = (0.28f * night + L * (1.0f - 0.6f * night) * (1.0f - 0.5f * cloud));
+    int min_wl = H, max_sub = 0;
     for (int x = 0; x < W; x++) {
-        float wl = waterline_at(s, x);
-        int wl_i = (int)floorf(wl);
-        float sub_y = s->substrate_y[x];
-        int sub_i = (int)floorf(sub_y);
+        int wli = (int)floorf(waterline_at(s, x));
+        int subi = (int)floorf(s->substrate_y[x]);
+        if (wli < min_wl) min_wl = wli;
+        if (subi > max_sub) max_sub = subi;
+        wl_arr[x] = wli;
+        sub_arr[x] = subi;
+        inv_h_arr[x] = 1.0f / fmaxf(1.0f, (float)(subi - wli));
+        float sh = sample_surface_shade(s, (float)x);
+        shade_arr[x] = sh;
+        float cw = 0.5f + 0.5f * sinf((float)x * 0.19f + t * 1.4f);
+        caustic_x[x] = (cw * cw * cw) * caustic_amp * (1.0f - sh);
+    }
+    if (max_sub > H) max_sub = H;
 
-        float shade = sample_surface_shade(s, (float)x);
+    /* Precompute 1D slanted light-shaft profile (replaces ~46k per-pixel sinf+powf calls) */
+    float day_beam = (1.0f - 0.78f * night) * (1.0f - 0.72f * cloud) * L;
+    int ray_pad = (int)ceilf(fabsf(slant) * (float)H) + 4;
+    int ray_min = -ray_pad;
+    int ray_len = W + 2 * ray_pad + 2;
+    if (ray_len > 1400) ray_len = 1400;
+    float ray_lut[1400];
+    for (int idx = 0; idx < ray_len; idx++) {
+        float rx = (float)(ray_min + idx);
+        float w1 = 0.5f + 0.5f * sinf(rx * 0.075f + t * 0.35f);
+        float w2 = 0.5f + 0.5f * sinf(rx * 0.16f - t * 0.22f + 1.4f);
+        float w  = w1 * 0.65f + w2 * 0.35f;
+        float ray_open = 1.0f - sample_surface_shade(s, rx);
+        ray_lut[idx] = powf(w, 2.2f) * ray_open * day_beam;
+    }
 
-        for (int y = 0; y < H; y++) {
-            if (y < wl_i) {
-                float fy = (float)y / fmaxf(1.0f, (float)s->waterline_y);
-                float ar = (12.0f + 24.0f * L) + 34.0f * warm * (0.4f + 0.6f * fy) - 4.0f * night;
-                float ag = (16.0f + 30.0f * L) + 18.0f * warm * (0.4f + 0.6f * fy) - 2.0f * night;
-                float ab = (22.0f + 34.0f * L) + 6.0f * night;
-                fb[y * W + x] = rgb((int)(ar * (0.78f + 0.22f * fy)),
-                                    (int)(ag * (0.78f + 0.22f * fy)),
-                                    (int)(ab * (0.78f + 0.22f * fy)));
-            } else if (y < sub_i) {
-                float depth = clampf((float)(y - wl_i) / fmaxf(1.0f, (float)(sub_i - wl_i)), 0.0f, 1.0f);
-                float dither = (bayer4(x, y) - 0.5f) * 3.0f;
+    /* Frame-constant palette terms */
+    float inv_wl_y = 1.0f / fmaxf(1.0f, (float)s->waterline_y);
+    float air_r0 = 12.0f + 24.0f * L - 4.0f * night;
+    float air_g0 = 16.0f + 30.0f * L - 2.0f * night;
+    float air_b0 = 22.0f + 34.0f * L + 6.0f * night;
 
-                float top_r = 12.0f + 38.0f * L + 28.0f * warm - 4.0f * night;
-                float top_g = 30.0f + 86.0f * L + 14.0f * warm - 8.0f * night + 6.0f * (stemp - 0.5f);
-                float top_b = 46.0f + 78.0f * L - 10.0f * warm + 12.0f * night - 4.0f * (stemp - 0.5f);
+    float top_r = 12.0f + 38.0f * L + 28.0f * warm - 4.0f * night;
+    float top_g = 30.0f + 86.0f * L + 14.0f * warm - 8.0f * night + 6.0f * (stemp - 0.5f);
+    float top_b = 46.0f + 78.0f * L - 10.0f * warm + 12.0f * night - 4.0f * (stemp - 0.5f);
 
-                float bot_r = 8.0f  + 14.0f * L + 6.0f * warm - 2.0f * night;
-                float bot_g = 16.0f + 36.0f * L + 3.0f * warm - 4.0f * night + 3.0f * (stemp - 0.5f);
-                float bot_b = 26.0f + 38.0f * L - 3.0f * warm + 6.0f * night;
+    float bot_r = 8.0f  + 14.0f * L + 6.0f * warm - 2.0f * night;
+    float bot_g = 16.0f + 36.0f * L + 3.0f * warm - 4.0f * night + 3.0f * (stemp - 0.5f);
+    float bot_b = 26.0f + 38.0f * L - 3.0f * warm + 6.0f * night;
 
-                float r = top_r + (bot_r - top_r) * powf(depth, 0.85f);
-                float g = top_g + (bot_g - top_g) * powf(depth, 0.85f);
-                float b = top_b + (bot_b - top_b) * powf(depth, 0.85f);
+    float dr_tb = bot_r - top_r;
+    float dg_tb = bot_g - top_g;
+    float db_tb = bot_b - top_b;
 
-                float ray_x = (float)x + (float)(y - wl_i) * slant;
-                float ray_open = 1.0f - sample_surface_shade(s, ray_x);
-                float wave1 = 0.5f + 0.5f * sinf(ray_x * 0.075f + t * 0.35f);
-                float wave2 = 0.5f + 0.5f * sinf(ray_x * 0.16f - t * 0.22f + 1.4f);
-                float day_beam = (1.0f - 0.78f * night) * (1.0f - 0.72f * cloud);
-                float shaft = powf(wave1 * 0.65f + wave2 * 0.35f, 2.2f)
-                            * ray_open * (1.0f - depth * 0.82f) * L * day_beam;
+    float sh_r = 18.0f + 26.0f * warm;
+    float sh_g = 32.0f + 10.0f * warm;
+    float sh_b = 26.0f - 12.0f * warm + 10.0f * night;
+
+    float ca_r = 22.0f + 24.0f * warm;
+    float ca_g = 32.0f + 10.0f * warm;
+    float ca_b = 30.0f - 8.0f * warm + 14.0f * night;
+
+    float alg_r_mul = 52.0f * L;
+    float alg_g_mul = 92.0f * L;
+    float alg_b_mul = 34.0f * L;
+
+    /* Row-major pass for cache-friendly sequential framebuffer writes */
+    for (int y = 0; y < max_sub; y++) {
+        uint32_t *row_fb = fb + y * W;
+        float fy = (float)y * inv_wl_y;
+        float air_scale = 0.78f + 0.22f * fy;
+        uint32_t air_col = rgb(
+            (int)((air_r0 + 34.0f * warm * (0.4f + 0.6f * fy)) * air_scale),
+            (int)((air_g0 + 18.0f * warm * (0.4f + 0.6f * fy)) * air_scale),
+            (int)(air_b0 * air_scale));
+
+        int gy = y / GRID_CELL;
+        if (gy >= s->grid_h) gy = s->grid_h - 1;
+        const Cell *grid_row = s->grid + gy * s->grid_w;
+
+        for (int x = 0; x < W; x++) {
+            int wli = wl_arr[x];
+            if (y < wli) {
+                row_fb[x] = air_col;
+            } else if (y < sub_arr[x]) {
+                float depth = (float)(y - wli) * inv_h_arr[x];
+                if (depth > 1.0f) depth = 1.0f;
+                float dp = g_depth_pow_lut[(int)(depth * 256.0f)];
+
+                float r = top_r + dr_tb * dp;
+                float g = top_g + dg_tb * dp;
+                float b = top_b + db_tb * dp;
+
+                int ridx = x + (int)((float)(y - wli) * slant) - ray_min;
+                if (ridx < 0) ridx = 0;
+                else if (ridx >= ray_len) ridx = ray_len - 1;
+                float shaft = ray_lut[ridx] * (1.0f - depth * 0.82f);
 
                 float caustic = (depth < 0.16f)
-                    ? (1.0f - depth / 0.16f)
-                      * powf(0.5f + 0.5f * sinf((float)x * 0.19f + t * 1.4f), 3.0f)
-                      * (0.28f * night + L * (1.0f - 0.6f * night) * (1.0f - 0.5f * cloud)) * (1.0f - shade)
+                    ? (1.0f - depth * 6.25f) * caustic_x[x]
                     : 0.0f;
 
-                r += shaft * (18.0f + 26.0f * warm) + caustic * (22.0f + 24.0f * warm);
-                g += shaft * (32.0f + 10.0f * warm) + caustic * (32.0f + 10.0f * warm);
-                b += shaft * (26.0f - 12.0f * warm + 10.0f * night) + caustic * (30.0f - 8.0f * warm + 14.0f * night);
+                r += shaft * sh_r + caustic * ca_r;
+                g += shaft * sh_g + caustic * ca_g;
+                b += shaft * sh_b + caustic * ca_b;
 
-                float alg = sample_water_algae(s, x, y);
-                float alg_vis = clampf((alg - 0.06f) * 1.35f, 0.0f, 0.65f);
-                r = r * (1.0f - alg_vis * 0.35f) + 52.0f * alg_vis * L;
-                g = g * (1.0f - alg_vis * 0.15f) + 92.0f * alg_vis * L;
-                b = b * (1.0f - alg_vis * 0.45f) + 34.0f * alg_vis * L;
+                int gx = x >> 3;
+                if (gx >= s->grid_w) gx = s->grid_w - 1;
+                float alg = grid_row[gx].water_algae;
+                if (alg > 0.06f) {
+                    float alg_vis = (alg - 0.06f) * 1.35f;
+                    if (alg_vis > 0.65f) alg_vis = 0.65f;
+                    r = r * (1.0f - alg_vis * 0.35f) + alg_r_mul * alg_vis;
+                    g = g * (1.0f - alg_vis * 0.15f) + alg_g_mul * alg_vis;
+                    b = b * (1.0f - alg_vis * 0.45f) + alg_b_mul * alg_vis;
+                }
 
-                float under_shade = 1.0f - shade * 0.20f * (1.0f - depth * 0.6f);
-                r *= under_shade;
-                g *= under_shade;
-                b *= under_shade;
-
-                fb[y * W + x] = rgb((int)(r + dither), (int)(g + dither), (int)(b + dither));
+                float under_shade = 1.0f - shade_arr[x] * 0.20f * (1.0f - depth * 0.6f);
+                float dither = (bayer4(x, y) - 0.5f) * 3.0f;
+                row_fb[x] = rgb((int)(r * under_shade + dither),
+                                (int)(g * under_shade + dither),
+                                (int)(b * under_shade + dither));
             }
         }
     }
@@ -706,28 +752,59 @@ static void render_glass_pane(uint32_t *fb, const Sim *s, bool boost_biofilm, bo
     float L = clampf(s->ambient_light, 0.18f, 1.0f);
     float light_mul = 0.50f + 0.50f * L;
 
-    for (int y = wl + 1; y < H; y++) {
+    int bf_r1 = (int)(96.0f * light_mul), bf_g1 = (int)(134.0f * light_mul), bf_b1 = (int)(64.0f * light_mul);
+    int bf_r0 = (int)(84.0f * light_mul), bf_g0 = (int)(120.0f * light_mul), bf_b0 = (int)(58.0f * light_mul);
+
+    /* Precompute horizontal bilinear biofilm coordinates once per frame */
+    int   bx0_arr[MAX_TANK_W];
+    int   bx1_arr[MAX_TANK_W];
+    float btx_arr[MAX_TANK_W];
+    int   sub_lim[MAX_TANK_W];
+    int   max_sub = 0;
+    for (int x = 0; x < W; x++) {
+        float fx = (float)x * (1.0f / (float)BIO_CELL) - 0.5f;
+        int x0 = (int)floorf(fx);
+        float tx = fx - (float)x0;
+        int x1 = x0 + 1;
+        if (x0 < 0) x0 = 0; else if (x0 >= s->bio_w) x0 = s->bio_w - 1;
+        if (x1 < 0) x1 = 0; else if (x1 >= s->bio_w) x1 = s->bio_w - 1;
+        bx0_arr[x] = x0;
+        bx1_arr[x] = x1;
+        btx_arr[x] = tx;
+        int sl = (int)(s->substrate_y[x] + 1.0f);
+        sub_lim[x] = sl;
+        if (sl > max_sub) max_sub = sl;
+    }
+    if (max_sub >= H) max_sub = H - 1;
+
+    for (int y = wl + 1; y <= max_sub; y++) {
+        float fy = (float)y * (1.0f / (float)BIO_CELL) - 0.5f;
+        int y0 = (int)floorf(fy);
+        float ty = fy - (float)y0;
+        int y1 = y0 + 1;
+        if (y0 < 0) y0 = 0; else if (y0 >= s->bio_h) y0 = s->bio_h - 1;
+        if (y1 < 0) y1 = 0; else if (y1 >= s->bio_h) y1 = s->bio_h - 1;
+        const float *brow0 = s->biofilm + y0 * s->bio_w;
+        const float *brow1 = s->biofilm + y1 * s->bio_w;
+        uint32_t *row_fb = fb + y * W;
+
         for (int x = 0; x < W; x++) {
-            if ((float)y > s->substrate_y[x] + 1.0f) continue;
-            float bf = sample_biofilm(s, (float)x, (float)y);
+            if (y > sub_lim[x]) continue;
+            int x0 = bx0_arr[x];
+            int x1 = bx1_arr[x];
+            float tx = btx_arr[x];
+            float v0 = brow0[x0] + (brow0[x1] - brow0[x0]) * tx;
+            float v1 = brow1[x0] + (brow1[x1] - brow1[x0]) * tx;
+            float bf = v0 + (v1 - v0) * ty;
             if (bf < 0.04f) continue;
 
             float strength = boost_biofilm ? clampf(bf * 1.45f, 0.0f, 0.85f)
                                            : clampf((bf - 0.03f) * 0.56f, 0.0f, 0.48f);
 
-            float d = bayer4(x, y);
-            if (bf > 0.12f && d < strength * 1.35f) {
-                blend_px(fb, W, H, x, y,
-                         (int)(96 * light_mul),
-                         (int)(134 * light_mul),
-                         (int)(64 * light_mul),
-                         strength * 0.88f);
+            if (bf > 0.12f && bayer4(x, y) < strength * 1.35f) {
+                row_fb[x] = blend_pixel(row_fb[x], bf_r1, bf_g1, bf_b1, strength * 0.88f);
             } else {
-                blend_px(fb, W, H, x, y,
-                         (int)(84 * light_mul),
-                         (int)(120 * light_mul),
-                         (int)(58 * light_mul),
-                         strength * 0.40f);
+                row_fb[x] = blend_pixel(row_fb[x], bf_r0, bf_g0, bf_b0, strength * 0.40f);
             }
         }
     }
@@ -815,19 +892,41 @@ static void render_glass_pane(uint32_t *fb, const Sim *s, bool boost_biofilm, bo
         }
     }
 
-    for (int y = 0; y < H; y++) {
+    /* Diagonal glass glare stripes (tight bounding box only) */
+    float glare_a = 0.045f * (0.4f + 0.6f * L);
+    int gy_max = (78 < H) ? 78 : H;
+    for (int y = 0; y < gy_max; y++) {
+        int x0 = 44 - y; if (x0 < 0) x0 = 0;
+        int x1 = 52 - y; if (x1 >= W) x1 = W - 1;
+        for (int x = x0; x <= x1; x++) {
+            blend_px(fb, W, H, x, y, 225, 245, 252, glare_a);
+        }
+        if (y < 58) {
+            int x2 = 60 - y; if (x2 < 0) x2 = 0;
+            int x3 = 63 - y; if (x3 >= W) x3 = W - 1;
+            for (int x = x2; x <= x3; x++) {
+                blend_px(fb, W, H, x, y, 225, 245, 252, glare_a);
+            }
+        }
+    }
+
+    /* Optional 2-px windowed tank rim (edges only) */
+    if (draw_frame && W >= 4 && H >= 4) {
         for (int x = 0; x < W; x++) {
-            int d1 = x + y;
-            if ((d1 >= 44 && d1 <= 52 && y < 78) || (d1 >= 60 && d1 <= 63 && y < 58)) {
-                blend_px(fb, W, H, x, y, 225, 245, 252, 0.045f * (0.4f + 0.6f * L));
-            }
-            if (draw_frame) {
-                if (x == 0 || x == W - 1 || y == 0 || y == H - 1) {
-                    blend_px(fb, W, H, x, y, 8, 14, 18, 0.55f);
-                } else if (x == 1 || x == W - 2 || y == 1 || y == H - 2) {
-                    blend_px(fb, W, H, x, y, 170, 210, 220, 0.09f);
-                }
-            }
+            blend_px(fb, W, H, x, 0,     8, 14, 18, 0.55f);
+            blend_px(fb, W, H, x, H - 1, 8, 14, 18, 0.55f);
+        }
+        for (int y = 1; y < H - 1; y++) {
+            blend_px(fb, W, H, 0,     y, 8, 14, 18, 0.55f);
+            blend_px(fb, W, H, W - 1, y, 8, 14, 18, 0.55f);
+        }
+        for (int x = 1; x < W - 1; x++) {
+            blend_px(fb, W, H, x, 1,     170, 210, 220, 0.09f);
+            blend_px(fb, W, H, x, H - 2, 170, 210, 220, 0.09f);
+        }
+        for (int y = 2; y < H - 2; y++) {
+            blend_px(fb, W, H, 1,     y, 170, 210, 220, 0.09f);
+            blend_px(fb, W, H, W - 2, y, 170, 210, 220, 0.09f);
         }
     }
 }
