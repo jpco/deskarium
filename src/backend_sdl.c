@@ -6,15 +6,33 @@
 #include <stdlib.h>
 #include <time.h>
 
+static bool recreate_buffers(SDL_Renderer *ren, int w, int h,
+                             SDL_Texture **tex_io, uint32_t **fb_io) {
+    uint32_t *new_fb = calloc((size_t)(w * h), sizeof(uint32_t));
+    if (!new_fb) return false;
+    SDL_Texture *new_tex = SDL_CreateTexture(
+        ren, SDL_PIXELFORMAT_XRGB8888, SDL_TEXTUREACCESS_STREAMING, w, h);
+    if (!new_tex) {
+        free(new_fb);
+        return false;
+    }
+    SDL_SetTextureScaleMode(new_tex, SDL_SCALEMODE_NEAREST);
+    if (*tex_io) SDL_DestroyTexture(*tex_io);
+    free(*fb_io);
+    *tex_io = new_tex;
+    *fb_io = new_fb;
+    return true;
+}
+
 int run_sdl_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, const AppConfig *cfg) {
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         fprintf(stderr, "deskarium: SDL_Init failed: %s\n", SDL_GetError());
         return 1;
     }
 
-    int scale = (cfg->window_scale > 0) ? cfg->window_scale : 4;
-    int win_w = TANK_W * scale;
-    int win_h = TANK_H * scale;
+    int pixel_size = (cfg->pixel_size > 0) ? cfg->pixel_size : 4;
+    int win_w = sim->width * pixel_size;
+    int win_h = sim->height * pixel_size;
 
     SDL_Window *win = SDL_CreateWindow("deskarium", win_w, win_h, SDL_WINDOW_RESIZABLE);
     if (!win) {
@@ -31,21 +49,11 @@ int run_sdl_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, const A
         return 1;
     }
 
-    SDL_Texture *tex = SDL_CreateTexture(
-        ren, SDL_PIXELFORMAT_XRGB8888, SDL_TEXTUREACCESS_STREAMING, TANK_W, TANK_H);
-    if (!tex) {
-        fprintf(stderr, "deskarium: SDL_CreateTexture failed: %s\n", SDL_GetError());
-        SDL_DestroyRenderer(ren);
-        SDL_DestroyWindow(win);
-        SDL_Quit();
-        return 1;
-    }
-    SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_NEAREST);
-
-    uint32_t *fb = calloc((size_t)(TANK_W * TANK_H), sizeof(uint32_t));
-    if (!fb) {
-        fprintf(stderr, "deskarium: out of memory\n");
-        SDL_DestroyTexture(tex);
+    SDL_Texture *tex = NULL;
+    uint32_t *fb = NULL;
+    int fb_w = sim->width, fb_h = sim->height;
+    if (!recreate_buffers(ren, fb_w, fb_h, &tex, &fb)) {
+        fprintf(stderr, "deskarium: failed creating SDL texture/framebuffer: %s\n", SDL_GetError());
         SDL_DestroyRenderer(ren);
         SDL_DestroyWindow(win);
         SDL_Quit();
@@ -56,6 +64,7 @@ int run_sdl_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, const A
         .show_hud = cfg->show_hud,
         .paused = false,
         .boost_biofilm = false,
+        .draw_frame = true,
         .sim_speed = cfg->sim_speed > 0.0f ? cfg->sim_speed : 1.0f
     };
 
@@ -124,15 +133,35 @@ int run_sdl_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, const A
                     case SDLK_C:
                         light_use_wall_clock(lc);
                         break;
+                    case SDLK_MINUS:
+                        if (pixel_size > 2) pixel_size--;
+                        break;
+                    case SDLK_EQUALS:
+                        if (pixel_size < 10) pixel_size++;
+                        break;
                     case SDLK_B:
                         opt.boost_biofilm = !opt.boost_biofilm;
                         break;
                     case SDLK_R:
                         seed_counter += 1337ULL;
-                        sim_init(sim, seed_counter);
+                        sim_init_sized(sim, sim->width, sim->height, seed_counter);
                         break;
                     default:
                         break;
+                }
+            }
+        }
+
+        /* Dynamically adapt tank dimensions to live window size at fixed pixel_size */
+        int out_w = win_w, out_h = win_h;
+        SDL_GetRenderOutputSize(ren, &out_w, &out_h);
+        int target_w = sim->width, target_h = sim->height;
+        sim_compute_dims(out_w, out_h, pixel_size, &target_w, &target_h);
+        if (target_w != sim->width || target_h != sim->height) {
+            if (sim_resize(sim, target_w, target_h)) {
+                if (recreate_buffers(ren, sim->width, sim->height, &tex, &fb)) {
+                    fb_w = sim->width;
+                    fb_h = sim->height;
                 }
             }
         }
@@ -168,26 +197,14 @@ int run_sdl_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, const A
             }
         }
 
-        render_tank(fb, sim, bs, &lc->state, &opt);
-        SDL_UpdateTexture(tex, NULL, fb, TANK_W * (int)sizeof(uint32_t));
-
-        int out_w = win_w, out_h = win_h;
-        SDL_GetRenderOutputSize(ren, &out_w, &out_h);
-
-        /* Aspect-preserving cover or fit: fit inside window cleanly with dark tank bezel */
-        float sx = (float)out_w / (float)TANK_W;
-        float sy = (float)out_h / (float)TANK_H;
-        float sc = (sx < sy) ? sx : sy;
-        SDL_FRect dst = {
-            .x = floorf(((float)out_w - (float)TANK_W * sc) * 0.5f),
-            .y = floorf(((float)out_h - (float)TANK_H * sc) * 0.5f),
-            .w = floorf((float)TANK_W * sc),
-            .h = floorf((float)TANK_H * sc)
-        };
+        if (fb_w == sim->width && fb_h == sim->height) {
+            render_tank(fb, sim, bs, &lc->state, &opt);
+            SDL_UpdateTexture(tex, NULL, fb, fb_w * (int)sizeof(uint32_t));
+        }
 
         SDL_SetRenderDrawColor(ren, 8, 12, 16, 255);
         SDL_RenderClear(ren);
-        SDL_RenderTexture(ren, tex, NULL, &dst);
+        SDL_RenderTexture(ren, tex, NULL, NULL);
         SDL_RenderPresent(ren);
 
         uint64_t elapsed = SDL_GetTicksNS() - frame_start;

@@ -380,7 +380,10 @@ int run_wayland_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, con
     }
     wl_display_roundtrip(st.display);
 
-    uint32_t *fb = calloc((size_t)(TANK_W * TANK_H), sizeof(uint32_t));
+    int pixel_size = (cfg->pixel_size > 0) ? cfg->pixel_size : 6;
+    int fb_w = sim->width;
+    int fb_h = sim->height;
+    uint32_t *fb = calloc((size_t)(fb_w * fb_h), sizeof(uint32_t));
     if (!fb) {
         fprintf(stderr, "deskarium: out of memory\n");
         wl_display_disconnect(st.display);
@@ -398,6 +401,7 @@ int run_wayland_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, con
         .show_hud = cfg->show_hud,
         .paused = false,
         .boost_biofilm = false,
+        .draw_frame = false,
         .sim_speed = cfg->sim_speed > 0.0f ? cfg->sim_speed : 1.0f
     };
 
@@ -461,6 +465,27 @@ int run_wayland_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, con
         }
         last_wall = now_wall;
 
+        /* Match tank dimensions to primary configured output at fixed pixel_size */
+        for (int i = 0; i < st.num_outputs; i++) {
+            OutputSlot *slot = &st.outputs[i];
+            if (slot->active && slot->configured && !slot->closed && slot->width > 0 && slot->height > 0) {
+                int target_w = sim->width, target_h = sim->height;
+                sim_compute_dims((int)slot->width, (int)slot->height, pixel_size, &target_w, &target_h);
+                if (target_w != sim->width || target_h != sim->height) {
+                    if (sim_resize(sim, target_w, target_h)) {
+                        uint32_t *new_fb = calloc((size_t)(sim->width * sim->height), sizeof(uint32_t));
+                        if (new_fb) {
+                            free(fb);
+                            fb = new_fb;
+                            fb_w = sim->width;
+                            fb_h = sim->height;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+
         brightness_update(bs, dt_real);
         double dt_sim = dt_real * (double)opt.sim_speed;
         light_update(lc, bs, dt_sim, opt.sim_speed);
@@ -474,7 +499,9 @@ int run_wayland_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, con
             }
         }
 
-        render_tank(fb, sim, bs, &lc->state, &opt);
+        if (fb_w == sim->width && fb_h == sim->height) {
+            render_tank(fb, sim, bs, &lc->state, &opt);
+        }
 
         for (int i = 0; i < st.num_outputs; i++) {
             OutputSlot *slot = &st.outputs[i];
@@ -489,7 +516,7 @@ int run_wayland_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, con
                 continue;
             }
 
-            blit_cover_nearest(buf->data, buf->width, buf->height, fb, TANK_W, TANK_H);
+            blit_cover_nearest(buf->data, buf->width, buf->height, fb, fb_w, fb_h);
             buf->busy = true;
             wl_surface_attach(slot->surface, buf->buffer, 0, 0);
             wl_surface_damage_buffer(slot->surface, 0, 0, buf->width, buf->height);

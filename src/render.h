@@ -12,10 +12,11 @@ typedef struct {
     bool show_hud;
     bool paused;
     bool boost_biofilm;
+    bool draw_frame;
     float sim_speed;
 } RenderOptions;
 
-/* Renders the tank into an XRGB8888 (0xFFRRGGBB) pixel buffer of size TANK_W * TANK_H. */
+/* Renders the tank into an XRGB8888 (0xFFRRGGBB) pixel buffer of size s->width * s->height. */
 void render_tank(uint32_t *fb, const Sim *s, const BrightnessSensor *bs,
                  const LightState *ls, const RenderOptions *opt);
 

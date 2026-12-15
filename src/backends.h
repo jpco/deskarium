@@ -22,7 +22,9 @@ typedef struct {
     float start_hour;
     float sim_speed;
     int fps;
-    int window_scale;
+    int pixel_size;
+    int init_width;
+    int init_height;
     uint64_t seed;
     const char *output_name;
     double headless_seconds;

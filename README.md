@@ -4,7 +4,7 @@ A lightweight, native C + SDL3 + Wayland (`wlr-layer-shell`) dynamic desktop bac
 
 ## Features
 
-- **Closed-ecosystem simulation (`320×180` virtual pixel tank)** — see [ECOLOGY.md](ECOLOGY.md) for a full breakdown of the chemistry, light attenuation, trophic interactions, and stability mechanics:
+- **Closed-ecosystem simulation (dynamic virtual pixel tank)** — adapts to the exact aspect ratio of your window or monitor at a fixed pixel size (`120..640 × 90..420` virtual px, with carrying capacities scaling naturally to tank area); see [ECOLOGY.md](ECOLOGY.md) for a full breakdown of the chemistry, light attenuation, trophic interactions, and stability mechanics:
   - **2D water & substrate chemistry:** light attenuation with depth and duckweed shading, dissolved $\text{O}_2$, dissolved nutrients, organic detritus settling, suspended microalgae, and front-glass biofilm.
   - **Primary producers:** rooted *Vallisneria* ribbon grass and leafy stem plants (with visible roots pressed against the glass and $\text{O}_2$ pearling bubbles when bright), floating duckweed, suspended microalgae, and front-glass biofilm.
   - **Cleanup crew / decomposers:** detritus worms living in the substrate pores (mineralizing settled detritus back into plant nutrients and poking tails higher into the water when $\text{O}_2$ dips).
@@ -30,8 +30,10 @@ make
 ### Windowed mode (SDL3)
 ```sh
 ./deskarium
-./deskarium --hud --scale 4
+./deskarium --hud --pixel-size 4
 ```
+
+Resizing the window dynamically resizes the aquarium in place (resampling chemistry/biofilm grids and remapping organisms with crisp square pixels and zero letterboxing).
 
 **Windowed controls:**
 - `H` / `Tab` — toggle ecology HUD
@@ -42,6 +44,7 @@ make
 - `,` / `.` — shift virtual clock `-1 h` / `+1 h`
 - `S` — advance virtual season (`+30 days`)
 - `C` — sync back to live system clock
+- `-` / `=` — decrease / increase virtual pixel size (`2..10` px)
 - `B` — boost glass biofilm visibility (debug)
 - `R` — re-seed a fresh tank
 - `Q` / `Esc` — quit
@@ -49,7 +52,7 @@ make
 ### River desktop wallpaper mode
 ```sh
 ./deskarium --wallpaper
-./deskarium --wallpaper --fps 15 --output eDP-1 --lat 45.0 --solar-blend 0.80
+./deskarium --wallpaper --fps 15 --pixel-size 6 --output eDP-1 --lat 45.0 --solar-blend 0.80
 ```
 
 Persistence is on by default in `--wallpaper` mode (off by default in windowed mode so test runs don't overwrite your live tank):

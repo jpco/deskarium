@@ -4,35 +4,30 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* Virtual pixel resolution of the tank cross-section (16:9) */
-#define TANK_W 320
-#define TANK_H 180
+/* Default and clamped virtual pixel dimensions */
+#define DEFAULT_TANK_W 320
+#define DEFAULT_TANK_H 180
+#define MIN_TANK_W     120
+#define MAX_TANK_W     640
+#define MIN_TANK_H     90
+#define MAX_TANK_H     420
 
-/* Waterline Y in virtual pixels */
-#define WATERLINE_Y 14
-
-/* Coarse chemistry/light grid (8x8 virtual pixels per cell) */
-#define GRID_W 40
-#define GRID_H 23
+/* Coarse chemistry/light cell size and fine glass biofilm cell size (in virtual px) */
 #define GRID_CELL 8
+#define BIO_CELL  4
 
-/* Higher-resolution glass-pane biofilm grid (4x4 virtual pixels per cell) */
-#define BIO_W 80
-#define BIO_H 45
-#define BIO_CELL 4
-
-/* Hard upper bounds on organisms (ecological carrying capacity is well below these) */
-#define MAX_PLANTS     44
-#define MAX_DUCKWEED   64
-#define MAX_WORMS      36
-#define MAX_SNAILS     24
-#define MAX_EGGS       18
-#define MAX_SHRIMP     18
-#define MAX_MICROFAUNA 90
-#define MAX_HYDRA      14
-#define MAX_BUBBLES    72
-#define MAX_MOTES      48
-#define MAX_PEBBLES    38
+/* Hard upper bounds on organisms (dynamic carrying capacities scale with tank size) */
+#define MAX_PLANTS     96
+#define MAX_DUCKWEED   128
+#define MAX_WORMS      72
+#define MAX_SNAILS     48
+#define MAX_EGGS       32
+#define MAX_SHRIMP     36
+#define MAX_MICROFAUNA 180
+#define MAX_HYDRA      28
+#define MAX_BUBBLES    144
+#define MAX_MOTES      96
+#define MAX_PEBBLES    96
 
 typedef enum {
     PLANT_VAL = 0,   /* Ribbon-like Vallisneria grass */
@@ -197,16 +192,23 @@ typedef struct {
     float ambient_light;   /* Current surface light [0, 1] */
     float season_temp;     /* Lagged seasonal warmth [0=winter, 1=summer] */
 
-    /* Substrate surface Y coordinate for each X pixel column */
-    float substrate_y[TANK_W];
-    /* Soil/sand strata interface offset per X column */
-    float strata_offset[TANK_W];
+    /* Dynamic tank geometry */
+    int width;
+    int height;
+    int waterline_y;
+    int grid_w;
+    int grid_h;
+    int bio_w;
+    int bio_h;
+    int num_pebbles;
 
-    Cell grid[GRID_W * GRID_H];
-    Cell grid_tmp[GRID_W * GRID_H];
-
-    /* Front-glass biofilm density [0, 1] */
-    float biofilm[BIO_W * BIO_H];
+    /* Dynamically allocated spatial fields */
+    float *substrate_y;    /* [width] */
+    float *strata_offset;  /* [width] */
+    Cell  *grid;           /* [grid_w * grid_h] */
+    Cell  *grid_tmp;       /* [grid_w * grid_h] */
+    float *biofilm;        /* [bio_w * bio_h] */
+    float *surface_shade;  /* [grid_w] */
 
     Plant plants[MAX_PLANTS];
     Duckweed duckweed[MAX_DUCKWEED];
@@ -229,13 +231,18 @@ typedef struct {
     float dormant_micro;
     float dormant_hydra;
 
-    /* Scratch buffers for per-column light attenuation */
-    float surface_shade[GRID_W];
-
     SimStats stats;
 } Sim;
 
+/* Compute clamped virtual tank dimensions preserving exact output aspect ratio
+ * at the requested physical pixel_size. */
+void sim_compute_dims(int out_w, int out_h, int pixel_size, int *tw_out, int *th_out);
+
 void sim_init(Sim *s, uint64_t seed);
+void sim_init_sized(Sim *s, int width, int height, uint64_t seed);
+bool sim_resize(Sim *s, int new_w, int new_h);
+void sim_destroy(Sim *s);
+
 void sim_step(Sim *s, float dt, float ambient_light, float season_temp);
 void sim_step_coarse(Sim *s, float dt, float ambient_light, float season_temp, float max_substep);
 float sim_substrate_y_at(const Sim *s, float x);

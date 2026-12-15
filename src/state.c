@@ -58,10 +58,10 @@ bool state_default_path(char *buf, size_t buf_len) {
 
 static void write_grid_field(FILE *f, const Sim *s, const char *section, int field_id) {
     fprintf(f, "\n[%s]\n", section);
-    for (int gy = 0; gy < GRID_H; gy++) {
+    for (int gy = 0; gy < s->grid_h; gy++) {
         fprintf(f, "row %d", gy);
-        for (int gx = 0; gx < GRID_W; gx++) {
-            const Cell *c = &s->grid[gy * GRID_W + gx];
+        for (int gx = 0; gx < s->grid_w; gx++) {
+            const Cell *c = &s->grid[gy * s->grid_w + gx];
             float v = 0.0f;
             switch (field_id) {
                 case 0: v = c->o2; break;
@@ -77,7 +77,7 @@ static void write_grid_field(FILE *f, const Sim *s, const char *section, int fie
 }
 
 bool state_save(const char *path, const Sim *sim, int64_t saved_unix_time) {
-    if (!path || !sim) return false;
+    if (!path || !sim || !sim->grid) return false;
     if (!ensure_parent_dir(path)) {
         fprintf(stderr, "deskarium: failed to create parent directory for %s\n", path);
         return false;
@@ -95,6 +95,7 @@ bool state_save(const char *path, const Sim *sim, int64_t saved_unix_time) {
 
     fprintf(f, "# deskarium closed-aquarium state snapshot (human-readable text)\n");
     fprintf(f, "deskarium_state %d\n", DESKARIUM_STATE_VERSION);
+    fprintf(f, "tank_size %d %d %d\n", sim->width, sim->height, sim->waterline_y);
     fprintf(f, "saved_unix %lld\n", (long long)saved_unix_time);
     fprintf(f, "rng_state %llu\n", (unsigned long long)sim->rng_state);
     fprintf(f, "sim_time %.4f\n", sim->sim_time);
@@ -107,10 +108,10 @@ bool state_save(const char *path, const Sim *sim, int64_t saved_unix_time) {
             (double)sim->dormant_hydra);
 
     fprintf(f, "\n[substrate]\n");
-    fprintf(f, "# col <start_x> followed by 8 pairs of (substrate_y, strata_offset)\n");
-    for (int x = 0; x < TANK_W; x += 8) {
+    fprintf(f, "# col <start_x> followed by up to 8 pairs of (substrate_y, strata_offset)\n");
+    for (int x = 0; x < sim->width; x += 8) {
         fprintf(f, "col %d", x);
-        for (int k = 0; k < 8 && (x + k) < TANK_W; k++) {
+        for (int k = 0; k < 8 && (x + k) < sim->width; k++) {
             fprintf(f, " %.2f %.2f", (double)sim->substrate_y[x + k], (double)sim->strata_offset[x + k]);
         }
         fputc('\n', f);
@@ -118,7 +119,7 @@ bool state_save(const char *path, const Sim *sim, int64_t saved_unix_time) {
 
     fprintf(f, "\n[pebbles]\n");
     fprintf(f, "# pebble x y rx ry shade\n");
-    for (int i = 0; i < MAX_PEBBLES; i++) {
+    for (int i = 0; i < sim->num_pebbles && i < MAX_PEBBLES; i++) {
         const Pebble *pb = &sim->pebbles[i];
         fprintf(f, "pebble %.2f %.2f %.2f %.2f %u\n",
                 (double)pb->x, (double)pb->y, (double)pb->rx, (double)pb->ry, (unsigned)pb->shade);
@@ -130,11 +131,11 @@ bool state_save(const char *path, const Sim *sim, int64_t saved_unix_time) {
     write_grid_field(f, sim, "grid_water_algae", 3);
 
     fprintf(f, "\n[biofilm]\n");
-    fprintf(f, "# 45 rows x 80 cols of front-glass biofilm density [0.00..1.00]\n");
-    for (int by = 0; by < BIO_H; by++) {
+    fprintf(f, "# %d rows x %d cols of front-glass biofilm density [0.00..1.00]\n", sim->bio_h, sim->bio_w);
+    for (int by = 0; by < sim->bio_h; by++) {
         fprintf(f, "row %d", by);
-        for (int bx = 0; bx < BIO_W; bx++) {
-            fprintf(f, " %.2f", (double)sim->biofilm[by * BIO_W + bx]);
+        for (int bx = 0; bx < sim->bio_w; bx++) {
+            fprintf(f, " %.2f", (double)sim->biofilm[by * sim->bio_w + bx]);
         }
         fputc('\n', f);
     }
@@ -265,18 +266,12 @@ static char *trim_lead(char *s) {
     return s;
 }
 
-bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
-    if (!path || !sim) return false;
-    FILE *f = fopen(path, "r");
-    if (!f) return false;
-
-    Sim *tmp = calloc(1, sizeof(Sim));
-    if (!tmp) {
-        fclose(f);
-        return false;
+static void init_empty_sized(Sim *tmp, int w, int h, int wl) {
+    sim_init_sized(tmp, w, h, 1ULL);
+    if (wl >= 8 && wl <= 24) {
+        tmp->waterline_y = wl;
     }
-    /* Initialize defaults (e.g. motes/substrate fallback) then clear dynamic arrays */
-    sim_init(tmp, 1ULL);
+    tmp->num_pebbles = 0;
     memset(tmp->plants, 0, sizeof(tmp->plants));
     memset(tmp->duckweed, 0, sizeof(tmp->duckweed));
     memset(tmp->worms, 0, sizeof(tmp->worms));
@@ -287,21 +282,58 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
     memset(tmp->hydra, 0, sizeof(tmp->hydra));
     memset(tmp->bubbles, 0, sizeof(tmp->bubbles));
     memset(tmp->motes, 0, sizeof(tmp->motes));
+}
+
+bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
+    if (!path || !sim) return false;
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+
+    Sim *tmp = calloc(1, sizeof(Sim));
+    if (!tmp) {
+        fclose(f);
+        return false;
+    }
 
     int version = 0;
-    int64_t saved_unix = 0;
-    ParseSection sec = SEC_HEADER;
+    int tank_w = DEFAULT_TANK_W;
+    int tank_h = DEFAULT_TANK_H;
+    int tank_wl = 14;
+    bool fields_ready = false;
 
+    int64_t saved_unix = 0;
+    uint64_t rng_state = 1ULL;
+    double sim_time = 0.0;
+    float ambient_light = 0.65f;
+    float season_temp = 0.5f;
+    float dorm[7] = {0};
+
+    ParseSection sec = SEC_HEADER;
     int n_pebble = 0, n_dw = 0, n_worm = 0, n_snail = 0, n_egg = 0;
     int n_shrimp = 0, n_micro = 0, n_hydra = 0, n_bubble = 0, n_mote = 0;
     int sub_cols_loaded = 0;
 
-    char line[2048];
+    char line[8192];
     while (fgets(line, sizeof(line), f)) {
         char *p = trim_lead(line);
         if (*p == '\0' || *p == '#') continue;
 
         if (*p == '[') {
+            if (!fields_ready) {
+                init_empty_sized(tmp, tank_w, tank_h, tank_wl);
+                tmp->rng_state = rng_state;
+                tmp->sim_time = sim_time;
+                tmp->ambient_light = ambient_light;
+                tmp->season_temp = season_temp;
+                tmp->dormant_plant    = dorm[0];
+                tmp->dormant_duckweed = dorm[1];
+                tmp->dormant_worm     = dorm[2];
+                tmp->dormant_snail    = dorm[3];
+                tmp->dormant_shrimp   = dorm[4];
+                tmp->dormant_micro    = dorm[5];
+                tmp->dormant_hydra    = dorm[6];
+                fields_ready = true;
+            }
             if (strncmp(p, "[substrate]", 11) == 0) sec = SEC_SUBSTRATE;
             else if (strncmp(p, "[pebbles]", 9) == 0) sec = SEC_PEBBLES;
             else if (strncmp(p, "[grid_o2]", 9) == 0) sec = SEC_GRID_O2;
@@ -316,37 +348,43 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
         if (sec == SEC_HEADER) {
             long long llv = 0;
             unsigned long long ullv = 0;
+            int w_in = 0, h_in = 0, wl_in = 0;
             if (sscanf(p, "deskarium_state %d", &version) == 1) {
                 if (version != DESKARIUM_STATE_VERSION) {
                     fprintf(stderr, "deskarium: unsupported state version %d in %s\n", version, path);
+                    sim_destroy(tmp);
                     free(tmp);
                     fclose(f);
                     return false;
                 }
+            } else if (sscanf(p, "tank_size %d %d %d", &w_in, &h_in, &wl_in) >= 2) {
+                tank_w = w_in;
+                tank_h = h_in;
+                if (wl_in > 0) tank_wl = wl_in;
             } else if (sscanf(p, "saved_unix %lld", &llv) == 1) {
                 saved_unix = (int64_t)llv;
             } else if (sscanf(p, "rng_state %llu", &ullv) == 1) {
-                tmp->rng_state = (uint64_t)ullv;
-            } else if (sscanf(p, "sim_time %lf", &tmp->sim_time) == 1) {
+                rng_state = (uint64_t)ullv;
+            } else if (sscanf(p, "sim_time %lf", &sim_time) == 1) {
                 /* parsed */
-            } else if (sscanf(p, "ambient_light %f", &tmp->ambient_light) == 1) {
+            } else if (sscanf(p, "ambient_light %f", &ambient_light) == 1) {
                 /* parsed */
-            } else if (sscanf(p, "season_temp %f", &tmp->season_temp) == 1) {
+            } else if (sscanf(p, "season_temp %f", &season_temp) == 1) {
                 /* parsed */
             } else if (sscanf(p, "dormant %f %f %f %f %f %f %f",
-                              &tmp->dormant_plant, &tmp->dormant_duckweed,
-                              &tmp->dormant_worm, &tmp->dormant_snail,
-                              &tmp->dormant_shrimp, &tmp->dormant_micro,
-                              &tmp->dormant_hydra) == 7) {
+                              &dorm[0], &dorm[1], &dorm[2], &dorm[3],
+                              &dorm[4], &dorm[5], &dorm[6]) == 7) {
                 /* parsed */
             }
+        } else if (!fields_ready) {
+            continue;
         } else if (sec == SEC_SUBSTRATE && strncmp(p, "col ", 4) == 0) {
             char *cur = p + 4;
             char *end = NULL;
             long sx = strtol(cur, &end, 10);
-            if (end == cur || sx < 0 || sx >= TANK_W) continue;
+            if (end == cur || sx < 0 || sx >= tmp->width) continue;
             cur = end;
-            for (int k = 0; k < 8 && (sx + k) < TANK_W; k++) {
+            for (int k = 0; k < 8 && (sx + k) < tmp->width; k++) {
                 float sy = strtof(cur, &end);
                 if (end == cur) break;
                 cur = end;
@@ -372,13 +410,13 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
             char *cur = p + 4;
             char *end = NULL;
             long gy = strtol(cur, &end, 10);
-            if (end == cur || gy < 0 || gy >= GRID_H) continue;
+            if (end == cur || gy < 0 || gy >= tmp->grid_h) continue;
             cur = end;
-            for (int gx = 0; gx < GRID_W; gx++) {
+            for (int gx = 0; gx < tmp->grid_w; gx++) {
                 float v = strtof(cur, &end);
                 if (end == cur) break;
                 cur = end;
-                Cell *c = &tmp->grid[gy * GRID_W + gx];
+                Cell *c = &tmp->grid[gy * tmp->grid_w + gx];
                 if (sec == SEC_GRID_O2) c->o2 = v;
                 else if (sec == SEC_GRID_NUTR) c->nutrients = v;
                 else if (sec == SEC_GRID_DETR) c->detritus = v;
@@ -388,13 +426,13 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
             char *cur = p + 4;
             char *end = NULL;
             long by = strtol(cur, &end, 10);
-            if (end == cur || by < 0 || by >= BIO_H) continue;
+            if (end == cur || by < 0 || by >= tmp->bio_h) continue;
             cur = end;
-            for (int bx = 0; bx < BIO_W; bx++) {
+            for (int bx = 0; bx < tmp->bio_w; bx++) {
                 float v = strtof(cur, &end);
                 if (end == cur) break;
                 cur = end;
-                tmp->biofilm[by * BIO_W + bx] = v;
+                tmp->biofilm[by * tmp->bio_w + bx] = v;
             }
         } else if (sec == SEC_ORGANISMS) {
             if (strncmp(p, "plant ", 6) == 0) {
@@ -496,24 +534,27 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
 
     fclose(f);
 
-    if (version != DESKARIUM_STATE_VERSION || sub_cols_loaded < TANK_W) {
+    if (version != DESKARIUM_STATE_VERSION || !fields_ready || sub_cols_loaded < tmp->width) {
         fprintf(stderr, "deskarium: invalid or truncated state file %s\n", path);
+        sim_destroy(tmp);
         free(tmp);
         return false;
     }
 
-    /* Populate motes if save file had none */
+    tmp->num_pebbles = n_pebble;
+
     if (n_mote == 0) {
-        for (int i = 0; i < MAX_MOTES; i++) {
+        for (int i = 0; i < 48 && i < MAX_MOTES; i++) {
             tmp->motes[i].active = true;
-            tmp->motes[i].x = (float)((i * 37) % (TANK_W - 8) + 4);
-            tmp->motes[i].y = (float)(WATERLINE_Y + 6 + (i * 23) % 120);
+            tmp->motes[i].x = (float)((i * 37) % (tmp->width - 8) + 4);
+            tmp->motes[i].y = (float)(tmp->waterline_y + 6 + (i * 23) % (tmp->height / 2));
             tmp->motes[i].vx = 0.2f;
             tmp->motes[i].vy = 0.2f;
             tmp->motes[i].alpha = 0.35f;
         }
     }
 
+    sim_destroy(sim);
     *sim = *tmp;
     free(tmp);
     if (saved_unix_time_out) {
@@ -525,7 +566,7 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
 double state_catchup(Sim *sim, float latitude_deg, float solar_blend,
                      int64_t from_unix, int64_t to_unix,
                      double max_catchup_seconds) {
-    if (!sim || to_unix <= from_unix) return 0.0;
+    if (!sim || !sim->grid || to_unix <= from_unix) return 0.0;
     double elapsed = (double)(to_unix - from_unix);
     if (elapsed < 10.0) return 0.0;
 
@@ -534,7 +575,6 @@ double state_catchup(Sim *sim, float latitude_deg, float solar_blend,
         from_unix = to_unix - (int64_t)elapsed;
     }
 
-    /* Convert starting unix timestamp to local day-of-year and hour-of-day */
     time_t start_t = (time_t)from_unix;
     struct tm lt;
     localtime_r(&start_t, &lt);
@@ -542,7 +582,6 @@ double state_catchup(Sim *sim, float latitude_deg, float solar_blend,
     if (doy > 365) doy = 365;
     float hour = (float)lt.tm_hour + (float)lt.tm_min / 60.0f + (float)lt.tm_sec / 3600.0f;
 
-    /* Treat screen as off (raw brightness = 0.0) during sleep/shutdown */
     BrightnessSensor off_bs;
     memset(&off_bs, 0, sizeof(off_bs));
     off_bs.raw_brightness = 0.0f;
@@ -554,7 +593,6 @@ double state_catchup(Sim *sim, float latitude_deg, float solar_blend,
     light_set_clock(&lc, doy, hour);
     light_update(&lc, &off_bs, 0.0, 0.0f);
 
-    /* Advance in 60-second solar chunks using stable 2.0s sim sub-steps */
     double rem = elapsed;
     while (rem > 0.0) {
         double chunk = (rem > 60.0) ? 60.0 : rem;

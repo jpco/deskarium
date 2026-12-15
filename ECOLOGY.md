@@ -8,22 +8,24 @@ The simulation is modeled after a **Walstad-style closed freshwater ecosphere ("
 
 ## 1. Spatial Structure & Time Integration
 
-The tank occupies a `320 × 180` virtual pixel cross-section split vertically into three physical zones:
+The tank uses dynamic virtual pixel dimensions (`width × height`, clamped to `120..640 × 90..420`, default `320 × 180`) computed from the window or output resolution at a fixed physical pixel size (`--pixel-size`, default `4` windowed, `6` wallpaper) so pixels stay square with zero letterboxing or cropping. It is split vertically into three physical zones:
 
 | Zone | Vertical extent | Ecological role |
 |---|---|---|
-| **Air gap** | `y < 14` (`WATERLINE_Y`) | Atmospheric $\text{O}_2$ reservoir (`0.90`); receives incoming light; supports floating duckweed on the meniscus. |
-| **Water column** | `14 <= y < substrate_y[x]` | Dissolved $\text{O}_2$, nutrients, suspended microalgae, settling detritus, swimming fauna, plant stems, and the submerged front glass pane. |
-| **Substrate** | `substrate_y[x] <= y < 180` | Rolling sand/soil contour (`y ≈ 138..158`) with slow diffusion, rich organic detritus pockets, plant roots, and detritus worms. |
+| **Air gap** | `y < waterline_y` (~`7.8%` of height, `10..18 px`) | Atmospheric $\text{O}_2$ reservoir (`0.90`); receives incoming light; supports floating duckweed on the meniscus. |
+| **Water column** | `waterline_y <= y < substrate_y[x]` | Dissolved $\text{O}_2$, nutrients, suspended microalgae, settling detritus, swimming fauna, plant stems, and the submerged front glass pane. |
+| **Substrate** | `substrate_y[x] <= y < height` | Rolling sand/soil contour (bottom ~`18%` of tank height) with slow diffusion, rich organic detritus pockets, plant roots, and detritus worms. |
 
-### Dual-grid representation
+### Dual-grid representation & live resizing
 
-Two spatial grids couple the continuous environment to discrete individual organisms:
+Two dynamically allocated spatial grids couple the continuous environment to discrete individual organisms:
 
-1. **Coarse chemistry & light grid (`40 × 23`, `8 × 8` px per cell):**
+1. **Coarse chemistry & light grid (`ceil(width/8) × ceil(height/8)`, `8 × 8` px per cell):**
    Stores local `light`, dissolved oxygen (`o2`), dissolved plant-available nutrients (`nutrients`, representing lumped inorganic N/P), unmineralized organic matter (`detritus`), and suspended phytoplankton (`water_algae`).
-2. **Fine front-glass biofilm grid (`80 × 45`, `4 × 4` px per cell):**
+2. **Fine front-glass biofilm grid (`ceil(width/4) × ceil(height/4)`, `4 × 4` px per cell):**
    Stores periphyton / glass-algae density (`biofilm ∈ [0, 1]`) growing directly on the front glass pane. Its higher resolution allows grazing snails to carve distinct, persistent clear trails across the glass.
+
+When a window or display changes dimensions (or a saved state is loaded onto a differently shaped display), `sim_resize` bilinearly resamples both grids and the substrate contour, proportionally remaps all organisms into the new water column and substrate bounds, and adjusts soft carrying capacities with tank width (`width / 320` for rooted plants, duckweed, and worms) and area (`(width * height) / (320 * 180)` for snails, shrimp, microfauna, and *Hydra*).
 
 ### Fixed sub-stepping & seasonal thermal pacing
 

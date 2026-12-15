@@ -14,7 +14,10 @@ static void print_usage(const char *prog) {
         "  -w, --wallpaper          Run as a Wayland background wallpaper (wlr-layer-shell / River)\n"
         "  -o, --output NAME        Target specific Wayland output (e.g. eDP-1) in wallpaper mode\n"
         "      --fps N              Render frame rate (default: 30 windowed, 15 wallpaper)\n"
-        "      --scale N            Initial window pixel scale in SDL mode (default: 4)\n"
+        "      --pixel-size N       Screen pixels per virtual tank pixel (default: 4 windowed, 6 wallpaper)\n"
+        "      --scale N            Alias for --pixel-size\n"
+        "      --width W            Initial virtual tank width (default: 320; auto-adapts to window/output)\n"
+        "      --height H           Initial virtual tank height (default: 180; auto-adapts to window/output)\n"
         "      --speed X            Simulation speed multiplier (default: 1.0)\n"
         "      --light VAL          Manual light override [0.0..1.0] (bypasses backlight + solar)\n"
         "      --lat DEG            Observer latitude in degrees for solar/seasonal arc (default: 45.0)\n"
@@ -39,8 +42,8 @@ static void print_usage(const char *prog) {
         "  1 2 3 4   Speed 1x/10x/60x/300x     [ / ]   Adjust manual light\n"
         "  L         Auto brightness+solar     , / .   Shift clock -1h / +1h\n"
         "  S         Advance season (+30d)     C       Sync to live system clock\n"
-        "  B         Highlight glass biofilm   R       Re-seed fresh tank\n"
-        "  Q / Esc   Quit\n",
+        "  - / =     Zoom pixel size out/in    B       Highlight glass biofilm\n"
+        "  R         Re-seed fresh tank        Q / Esc Quit\n",
         prog);
 }
 
@@ -79,17 +82,18 @@ static int run_headless(Sim *sim, BrightnessSensor *bs, LightController *lc, con
     }
 
     if (cfg->snapshot_path) {
-        uint32_t *fb = calloc((size_t)(TANK_W * TANK_H), sizeof(uint32_t));
+        uint32_t *fb = calloc((size_t)(sim->width * sim->height), sizeof(uint32_t));
         if (fb) {
             RenderOptions opt = {
                 .show_hud = cfg->show_hud,
                 .paused = false,
                 .boost_biofilm = false,
+                .draw_frame = !cfg->wallpaper_mode,
                 .sim_speed = 1.0f
             };
             render_tank(fb, sim, bs, &lc->state, &opt);
-            if (render_save_ppm(cfg->snapshot_path, fb, TANK_W, TANK_H, 3)) {
-                printf("Saved snapshot to %s\n", cfg->snapshot_path);
+            if (render_save_ppm(cfg->snapshot_path, fb, sim->width, sim->height, 3)) {
+                printf("Saved snapshot to %s (%dx%d)\n", cfg->snapshot_path, sim->width, sim->height);
             } else {
                 fprintf(stderr, "Failed to save snapshot to %s\n", cfg->snapshot_path);
             }
@@ -103,7 +107,9 @@ int main(int argc, char **argv) {
     AppConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.sim_speed = 1.0f;
-    cfg.window_scale = 4;
+    cfg.pixel_size = 0; /* Defaults to 4 windowed, 6 wallpaper */
+    cfg.init_width = DEFAULT_TANK_W;
+    cfg.init_height = DEFAULT_TANK_H;
     cfg.latitude_deg = 45.0f;
     cfg.solar_blend = 0.80f;
     cfg.start_day = -1;
@@ -119,8 +125,12 @@ int main(int argc, char **argv) {
             cfg.output_name = argv[++i];
         } else if (strcmp(argv[i], "--fps") == 0 && i + 1 < argc) {
             cfg.fps = atoi(argv[++i]);
-        } else if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
-            cfg.window_scale = atoi(argv[++i]);
+        } else if ((strcmp(argv[i], "--pixel-size") == 0 || strcmp(argv[i], "--scale") == 0) && i + 1 < argc) {
+            cfg.pixel_size = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
+            cfg.init_width = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
+            cfg.init_height = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--speed") == 0 && i + 1 < argc) {
             cfg.sim_speed = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--light") == 0 && i + 1 < argc) {
@@ -226,7 +236,9 @@ int main(int argc, char **argv) {
     }
 
     if (!loaded) {
-        sim_init(sim, cfg.seed);
+        sim_init_sized(sim, cfg.init_width, cfg.init_height, cfg.seed);
+    } else if (cfg.init_width != DEFAULT_TANK_W || cfg.init_height != DEFAULT_TANK_H) {
+        sim_resize(sim, cfg.init_width, cfg.init_height);
     }
     /* Warm up 1 tick so stats & local light grid are populated */
     sim_step(sim, 0.05f, lc.state.ambient_light, lc.state.season_temp);
@@ -246,6 +258,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    sim_destroy(sim);
     free(sim);
     return rc;
 }
