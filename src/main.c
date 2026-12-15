@@ -1,10 +1,25 @@
 #include "backends.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+static bool parse_hex_color(const char *str, uint8_t *r, uint8_t *g, uint8_t *b) {
+    if (!str) return false;
+    if (*str == '#') str++;
+    if (strlen(str) != 6) return false;
+    for (int i = 0; i < 6; i++) {
+        if (!isxdigit((unsigned char)str[i])) return false;
+    }
+    unsigned int val = (unsigned int)strtoul(str, NULL, 16);
+    *r = (uint8_t)((val >> 16) & 0xFFU);
+    *g = (uint8_t)((val >> 8)  & 0xFFU);
+    *b = (uint8_t)(val & 0xFFU);
+    return true;
+}
 
 static void print_usage(const char *prog) {
     fprintf(stderr,
@@ -24,6 +39,8 @@ static void print_usage(const char *prog) {
         "      --solar-blend VAL    Blend weight [0=screen only .. 1=full diurnal+screen] (default: 0.80)\n"
         "      --day DOY            Start virtual clock on day of year [1..365] (e.g. 172=Jun 21, 355=Dec 21)\n"
         "      --hour H             Start virtual clock at hour of day [0..24)\n"
+        "      --bg [#]RRGGBB       Backdrop/air hex color (auto-derives water depth unless --water is set)\n"
+        "      --water [#]RRGGBB    Override daytime upper-water tint hex color (derives deep water)\n"
         "      --hud                Show ecology stats overlay\n"
         "      --seed N             RNG seed (default: current time)\n"
         "      --persist            Enable state persistence (default: ON for --wallpaper, OFF windowed)\n"
@@ -90,7 +107,11 @@ static int run_headless(Sim *sim, BrightnessSensor *bs, LightController *lc, con
                 .paused = false,
                 .boost_biofilm = false,
                 .draw_frame = !cfg->wallpaper_mode,
-                .sim_speed = 1.0f
+                .sim_speed = 1.0f,
+                .has_bg_color = cfg->has_bg_color,
+                .bg_r = cfg->bg_r, .bg_g = cfg->bg_g, .bg_b = cfg->bg_b,
+                .has_water_color = cfg->has_water_color,
+                .water_r = cfg->water_r, .water_g = cfg->water_g, .water_b = cfg->water_b
             };
             render_tank(fb, sim, bs, &lc->state, &opt);
             if (render_save_ppm(cfg->snapshot_path, fb, sim->width, sim->height, 3)) {
@@ -147,6 +168,20 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--hour") == 0 && i + 1 < argc) {
             cfg.has_start_clock = true;
             cfg.start_hour = (float)atof(argv[++i]);
+        } else if (strcmp(argv[i], "--bg") == 0 && i + 1 < argc) {
+            const char *hex = argv[++i];
+            if (!parse_hex_color(hex, &cfg.bg_r, &cfg.bg_g, &cfg.bg_b)) {
+                fprintf(stderr, "deskarium: invalid --bg color '%s' (expected [#]RRGGBB)\n", hex);
+                return 1;
+            }
+            cfg.has_bg_color = true;
+        } else if (strcmp(argv[i], "--water") == 0 && i + 1 < argc) {
+            const char *hex = argv[++i];
+            if (!parse_hex_color(hex, &cfg.water_r, &cfg.water_g, &cfg.water_b)) {
+                fprintf(stderr, "deskarium: invalid --water color '%s' (expected [#]RRGGBB)\n", hex);
+                return 1;
+            }
+            cfg.has_water_color = true;
         } else if (strcmp(argv[i], "--hud") == 0) {
             cfg.show_hud = true;
         } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {

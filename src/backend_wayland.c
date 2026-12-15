@@ -454,7 +454,11 @@ int run_wayland_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, con
         .paused = false,
         .boost_biofilm = false,
         .draw_frame = false,
-        .sim_speed = cfg->sim_speed > 0.0f ? cfg->sim_speed : 1.0f
+        .sim_speed = cfg->sim_speed > 0.0f ? cfg->sim_speed : 1.0f,
+        .has_bg_color = cfg->has_bg_color,
+        .bg_r = cfg->bg_r, .bg_g = cfg->bg_g, .bg_b = cfg->bg_b,
+        .has_water_color = cfg->has_water_color,
+        .water_r = cfg->water_r, .water_g = cfg->water_g, .water_b = cfg->water_b
     };
 
     int target_fps = (cfg->fps > 0) ? cfg->fps : 15;

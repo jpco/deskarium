@@ -28,6 +28,8 @@ make
 ```sh
 ./deskarium
 ./deskarium --hud --pixel-size 4
+./deskarium --bg 2e3440                    # Theme-matched backdrop (auto-derives water)
+./deskarium --bg dce8ee --water 7eb8c4     # Frosted backlit tank + custom water tint
 ```
 
 Resizing the window dynamically resizes the aquarium in place (resampling chemistry/biofilm grids and remapping organisms with crisp square pixels and zero letterboxing).

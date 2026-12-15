@@ -14,6 +14,11 @@ typedef struct {
     bool boost_biofilm;
     bool draw_frame;
     float sim_speed;
+
+    bool has_bg_color;
+    uint8_t bg_r, bg_g, bg_b;
+    bool has_water_color;
+    uint8_t water_r, water_g, water_b;
 } RenderOptions;
 
 /* Renders the tank into an XRGB8888 (0xFFRRGGBB) pixel buffer of size s->width * s->height. */

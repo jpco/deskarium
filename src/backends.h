@@ -38,6 +38,11 @@ typedef struct {
     double autosave_seconds;
     char state_path[1024];
     const char *restock_guild;
+
+    bool has_bg_color;
+    uint8_t bg_r, bg_g, bg_b;
+    bool has_water_color;
+    uint8_t water_r, water_g, water_b;
 } AppConfig;
 
 int run_sdl_backend(Sim *sim, BrightnessSensor *bs, LightController *lc, const AppConfig *cfg);

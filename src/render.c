@@ -107,7 +107,8 @@ static void ensure_depth_pow_lut(void) {
 }
 
 /* --- 1. Air gap, water column gradient, and diurnal/seasonal light shafts --- */
-static void render_water_and_air(uint32_t *fb, const Sim *s, const LightState *ls) {
+static void render_water_and_air(uint32_t *fb, const Sim *s, const LightState *ls,
+                                 const RenderOptions *opt) {
     ensure_depth_pow_lut();
 
     int W = s->width, H = s->height;
@@ -161,17 +162,55 @@ static void render_water_and_air(uint32_t *fb, const Sim *s, const LightState *l
 
     /* Frame-constant palette terms */
     float inv_wl_y = 1.0f / fmaxf(1.0f, (float)s->waterline_y);
-    float air_r0 = 12.0f + 24.0f * L - 4.0f * night;
-    float air_g0 = 16.0f + 30.0f * L - 2.0f * night;
-    float air_b0 = 22.0f + 34.0f * L + 6.0f * night;
+    float air_r0, air_g0, air_b0;
+    float top_r, top_g, top_b;
+    float bot_r, bot_g, bot_b;
 
-    float top_r = 12.0f + 38.0f * L + 28.0f * warm - 4.0f * night;
-    float top_g = 30.0f + 86.0f * L + 14.0f * warm - 8.0f * night + 6.0f * (stemp - 0.5f);
-    float top_b = 46.0f + 78.0f * L - 10.0f * warm + 12.0f * night - 4.0f * (stemp - 0.5f);
+    if (opt && opt->has_bg_color) {
+        float lum_scale = 0.24f + 0.76f * L;
+        air_r0 = (float)opt->bg_r * lum_scale - 4.0f * night;
+        air_g0 = (float)opt->bg_g * lum_scale - 2.0f * night;
+        air_b0 = (float)opt->bg_b * lum_scale + 6.0f * night;
+    } else {
+        air_r0 = 12.0f + 24.0f * L - 4.0f * night;
+        air_g0 = 16.0f + 30.0f * L - 2.0f * night;
+        air_b0 = 22.0f + 34.0f * L + 6.0f * night;
+    }
 
-    float bot_r = 8.0f  + 14.0f * L + 6.0f * warm - 2.0f * night;
-    float bot_g = 16.0f + 36.0f * L + 3.0f * warm - 4.0f * night + 3.0f * (stemp - 0.5f);
-    float bot_b = 26.0f + 38.0f * L - 3.0f * warm + 6.0f * night;
+    if (opt && opt->has_water_color) {
+        float w_scale = 0.24f + 0.76f * L;
+        top_r = (float)opt->water_r * w_scale + 26.0f * warm - 4.0f * night;
+        top_g = (float)opt->water_g * w_scale + 13.0f * warm - 7.0f * night + 5.0f * (stemp - 0.5f);
+        top_b = (float)opt->water_b * w_scale - 9.0f * warm + 11.0f * night - 3.0f * (stemp - 0.5f);
+
+        bot_r = top_r * 0.46f;
+        bot_g = top_g * 0.50f;
+        bot_b = top_b * 0.54f;
+    } else if (opt && opt->has_bg_color) {
+        /* Optical Beer-Lambert derivation: backdrop filtered through water + gentle in-scatter */
+        float br = (float)opt->bg_r;
+        float bg = (float)opt->bg_g;
+        float bb = (float)opt->bg_b;
+        float luma = (0.299f * br + 0.587f * bg + 0.114f * bb) / 255.0f;
+        float lum_scale = 0.26f + 0.74f * L;
+        float scatter = (1.0f - 0.50f * luma) * L;
+
+        top_r = br * 0.74f * lum_scale + 4.0f * scatter + 26.0f * warm - 4.0f * night;
+        top_g = bg * 0.94f * lum_scale + 16.0f * scatter + 13.0f * warm - 7.0f * night + 5.0f * (stemp - 0.5f);
+        top_b = bb * 0.92f * lum_scale + 18.0f * scatter - 9.0f * warm + 11.0f * night - 3.0f * (stemp - 0.5f);
+
+        bot_r = top_r * 0.48f;
+        bot_g = top_g * 0.52f;
+        bot_b = top_b * 0.56f;
+    } else {
+        top_r = 12.0f + 38.0f * L + 28.0f * warm - 4.0f * night;
+        top_g = 30.0f + 86.0f * L + 14.0f * warm - 8.0f * night + 6.0f * (stemp - 0.5f);
+        top_b = 46.0f + 78.0f * L - 10.0f * warm + 12.0f * night - 4.0f * (stemp - 0.5f);
+
+        bot_r = 8.0f  + 14.0f * L + 6.0f * warm - 2.0f * night;
+        bot_g = 16.0f + 36.0f * L + 3.0f * warm - 4.0f * night + 3.0f * (stemp - 0.5f);
+        bot_b = 26.0f + 38.0f * L - 3.0f * warm + 6.0f * night;
+    }
 
     float dr_tb = bot_r - top_r;
     float dg_tb = bot_g - top_g;
@@ -1069,7 +1108,7 @@ static void render_hud(uint32_t *fb, const Sim *s, const BrightnessSensor *bs,
 void render_tank(uint32_t *fb, const Sim *s, const BrightnessSensor *bs,
                  const LightState *ls, const RenderOptions *opt) {
     if (!fb || !s || !s->grid) return;
-    render_water_and_air(fb, s, ls);
+    render_water_and_air(fb, s, ls, opt);
     render_plants(fb, s);
     render_substrate_and_worms(fb, s);
     render_water_life(fb, s);
