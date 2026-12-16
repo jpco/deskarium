@@ -479,7 +479,8 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
                                &pl.phase, &pl.pearling, &var, &pl.age, &pl.max_age);
                 if (n >= 11 && idx >= 0 && idx < MAX_PLANTS) {
                     pl.active = true;
-                    pl.kind = (kind == PLANT_STEM) ? PLANT_STEM : PLANT_VAL;
+                    pl.kind = (kind >= PLANT_VAL && kind <= PLANT_MOSS)
+                              ? (PlantKind)kind : PLANT_VAL;
                     pl.variant = (uint8_t)var;
                     tmp->plants[idx] = pl;
                 }
@@ -591,7 +592,7 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
                 if (sscanf(p + 10, "%d %f %f %f %f %f %f %d",
                            &kind, &pr->x, &pr->y, &pr->vy,
                            &pr->age, &pr->max_age, &pr->min_dormancy, &ris) >= 7) {
-                    if (kind >= PROP_RHIZOME_VAL && kind <= PROP_HYDRA_CYST) {
+                    if (kind >= PROP_RHIZOME_VAL && kind <= PROP_MOSS_SPORE) {
                         pr->active = true;
                         pr->kind = (PropaguleKind)kind;
                         pr->rising = (ris != 0);
@@ -615,12 +616,16 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
 
     /* Upgrade legacy v1/v2 saves with a modest natural pond-mud seed bank */
     if (version < 3 && n_prop == 0) {
-        const PropaguleKind kinds[6] = {
+        const PropaguleKind kinds[8] = {
             PROP_RHIZOME_VAL, PROP_RHIZOME_STEM, PROP_TURION,
-            PROP_WORM_COCOON, PROP_EPHIPPIUM, PROP_HYDRA_CYST
+            PROP_WORM_COCOON, PROP_EPHIPPIUM, PROP_HYDRA_CYST,
+            PROP_RHIZOME_CRYPT, PROP_MOSS_SPORE
         };
-        const float max_ages[6] = { 180000.0f, 180000.0f, 150000.0f, 120000.0f, 160000.0f, 110000.0f };
-        for (int k = 0; k < 6; k++) {
+        const float max_ages[8] = {
+            180000.0f, 180000.0f, 150000.0f, 120000.0f,
+            160000.0f, 110000.0f, 220000.0f, 240000.0f
+        };
+        for (int k = 0; k < 8; k++) {
             for (int c = 0; c < 3 && n_prop < MAX_PROPAGULES; c++) {
                 Propagule *pr = &tmp->propagules[n_prop++];
                 float px = 14.0f + (float)((k * 43 + c * 79) % (tmp->width - 28));
@@ -628,7 +633,7 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
                 pr->active = true;
                 pr->kind = kinds[k];
                 pr->x = px;
-                pr->y = (kinds[k] <= PROP_RHIZOME_STEM || kinds[k] == PROP_WORM_COCOON)
+                pr->y = (kinds[k] <= PROP_RHIZOME_STEM || kinds[k] == PROP_WORM_COCOON || kinds[k] == PROP_RHIZOME_CRYPT)
                         ? sy + 3.0f + (float)(c * 2) : sy + 0.3f;
                 pr->vy = 0.0f;
                 pr->age = 0.0f;

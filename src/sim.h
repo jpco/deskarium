@@ -28,11 +28,13 @@
 #define MAX_BUBBLES    160
 #define MAX_MOTES      96
 #define MAX_PEBBLES    96
-#define MAX_PROPAGULES 200
+#define MAX_PROPAGULES 240
 
 typedef enum {
-    PLANT_VAL = 0,   /* Ribbon-like Vallisneria grass */
-    PLANT_STEM = 1   /* Leafy stem plant (Rotala / Elodea style) */
+    PLANT_VAL   = 0, /* Mid-light ribbon-like Vallisneria grass (canopy) */
+    PLANT_STEM  = 1, /* Sun-loving fast Rotala/Elodea stem plant (canopy) */
+    PLANT_CRYPT = 2, /* Shade-tolerant slow Cryptocoryne rosette (understory) */
+    PLANT_MOSS  = 3  /* Ultra-low-light creeping Java moss cushion (benthic carpet) */
 } PlantKind;
 
 typedef struct {
@@ -173,12 +175,14 @@ typedef struct {
 } Mote;
 
 typedef enum {
-    PROP_RHIZOME_VAL  = 0, /* Buried Vallisneria rhizome/seed */
-    PROP_RHIZOME_STEM = 1, /* Buried stem-plant seed/nodule */
-    PROP_TURION       = 2, /* Sinking duckweed turion (floats back up to sprout) */
-    PROP_WORM_COCOON  = 3, /* Soil-buried detritus worm egg cocoon */
-    PROP_EPHIPPIUM    = 4, /* Microfauna resting egg / ephippium */
-    PROP_HYDRA_CYST   = 5  /* Hardened thecate Hydra resting cyst */
+    PROP_RHIZOME_VAL   = 0, /* Buried Vallisneria rhizome/seed */
+    PROP_RHIZOME_STEM  = 1, /* Buried sun-loving stem-plant seed/nodule */
+    PROP_TURION        = 2, /* Sinking duckweed turion (floats back up to sprout) */
+    PROP_WORM_COCOON   = 3, /* Soil-buried detritus worm egg cocoon */
+    PROP_EPHIPPIUM     = 4, /* Microfauna resting egg / ephippium */
+    PROP_HYDRA_CYST    = 5, /* Hardened thecate Hydra resting cyst */
+    PROP_RHIZOME_CRYPT = 6, /* Shade-tolerant Cryptocoryne corm */
+    PROP_MOSS_SPORE    = 7  /* Creeping Java moss fragment/spore */
 } PropaguleKind;
 
 typedef struct {

@@ -293,96 +293,255 @@ static void render_water_and_air(uint32_t *fb, const Sim *s, const LightState *l
     }
 }
 
-/* --- 2. Rooted aquatic plants --- */
+/* --- 2. Rooted aquatic plants (2-pass: canopy Val/Rotala, then understory Crypt/Moss) --- */
 static void render_plants(uint32_t *fb, const Sim *s) {
     int W = s->width, H = s->height, wl = s->waterline_y;
     float L = clampf(s->ambient_light, 0.20f, 1.0f);
     float t = (float)s->sim_time;
     float sway_mul = 1.0f + 0.35f * s->env_heat + 0.25f * s->env_agitation;
 
-    for (int i = 0; i < MAX_PLANTS; i++) {
-        const Plant *p = &s->plants[i];
-        if (!p->active) continue;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < MAX_PLANTS; i++) {
+            const Plant *p = &s->plants[i];
+            if (!p->active) continue;
+            bool understory = (p->kind == PLANT_CRYPT || p->kind == PLANT_MOSS);
+            if ((pass == 0 && understory) || (pass == 1 && !understory)) continue;
 
-        float base_y = sim_substrate_y_at(s, p->x);
-        int segs = (int)p->height;
-        if (segs < 4) continue;
-
-        /* Vibrant green when healthy -> olive-gold -> warm russet-tan during senescence */
-        float h = clampf(p->health, 0.10f, 1.0f);
-        float sen = 1.0f - h;
-        int dark_r = (int)((20 + sen * 68) * (0.45f + 0.55f * L));
-        int dark_g = (int)((64 + (p->variant * 6) - sen * 12) * (0.45f + 0.55f * L));
-        int dark_b = (int)((34 + (p->kind == PLANT_VAL ? 8 : 0) - sen * 16) * (0.45f + 0.55f * L));
-
-        int mid_r  = (int)((36 + sen * 92) * (0.48f + 0.52f * L));
-        int mid_g  = (int)((108 + (p->variant * 8) - sen * 24) * (0.48f + 0.52f * L));
-        int mid_b  = (int)((46 + (p->kind == PLANT_VAL ? 12 : 0) - sen * 24) * (0.48f + 0.52f * L));
-
-        int hi_r   = (int)((78 + sen * 86) * (0.50f + 0.50f * L));
-        int hi_g   = (int)((162 + (p->variant * 8) - sen * 42) * (0.50f + 0.50f * L));
-        int hi_b   = (int)((64 + (p->kind == PLANT_VAL ? 12 : 4) - sen * 30) * (0.50f + 0.50f * L));
-
-        uint32_t c_dark = rgb(dark_r, dark_g, dark_b);
-        uint32_t c_mid  = rgb(mid_r, mid_g, mid_b);
-        uint32_t c_hi   = rgb(hi_r, hi_g, hi_b);
-
-        if (p->kind == PLANT_VAL) {
-            int blades = 2 + (p->variant & 1);
-            for (int b = 0; b < blades; b++) {
-                float b_frac = (b == 0) ? 1.0f : ((b == 1) ? 0.78f : 0.62f);
-                int b_segs = (int)(p->height * b_frac);
-                float bx0 = p->x + (float)(b - 1) * 2.0f;
-                float curl = (b == 0 ? 1.0f : (b == 1 ? -1.1f : 0.7f));
-                for (int k = 0; k < b_segs; k++) {
-                    float f = (float)k / fmaxf(1.0f, (float)b_segs);
-                    float sway = sinf(t * 0.95f + p->phase + f * 2.2f + b * 0.7f) * (3.8f * sway_mul * f * f)
-                               + curl * (3.2f * f * f);
-                    int px = (int)roundf(bx0 + sway);
-                    int py = (int)roundf(base_y - (float)k);
-                    if (py <= wl + 1) break;
-
-                    uint32_t col = (f > 0.72f) ? c_hi : ((f > 0.25f) ? c_mid : c_dark);
-                    put_px(fb, W, H, px, py, col);
-                    if (f < 0.75f) {
-                        put_px(fb, W, H, px + 1, py, (f > 0.45f) ? c_mid : c_dark);
-                    }
-                }
+            float base_y = sim_substrate_y_at(s, p->x);
+            int segs = (int)p->height;
+            if (p->kind == PLANT_MOSS) {
+                if (p->height < 2.8f) continue;
+            } else if (segs < 4) {
+                continue;
             }
-        } else {
-            for (int k = 0; k < segs; k++) {
-                float f = (float)k / fmaxf(1.0f, (float)segs);
-                float sway = sinf(t * 0.85f + p->phase + f * 1.8f) * (2.6f * sway_mul * f * f);
-                int sx = (int)roundf(p->x + sway);
-                int sy = (int)roundf(base_y - (float)k);
-                if (sy <= wl + 1) break;
 
-                put_px(fb, W, H, sx, sy, c_dark);
+            /* Vibrant green when healthy -> olive-gold -> warm russet-tan during senescence */
+            float h = clampf(p->health, 0.10f, 1.0f);
+            float sen = 1.0f - h;
+            float l_dark = 0.45f + 0.55f * L;
+            float l_mid  = 0.48f + 0.52f * L;
+            float l_hi   = 0.50f + 0.50f * L;
 
-                if (k >= 4 && (k % 4 == 0)) {
-                    int reach = (f > 0.85f) ? 2 : 4;
-                    int droop = (k % 8 == 0) ? 1 : 0;
-                    uint32_t lc_top = (f > 0.55f) ? c_hi : c_mid;
-                    uint32_t lc_bot = (f > 0.55f) ? c_mid : c_dark;
+            if (p->kind == PLANT_VAL) {
+                uint32_t c_dark = rgb((int)((20 + sen * 68) * l_dark),
+                                      (int)((64 + p->variant * 6 - sen * 12) * l_dark),
+                                      (int)((42 - sen * 16) * l_dark));
+                uint32_t c_mid  = rgb((int)((36 + sen * 92) * l_mid),
+                                      (int)((108 + p->variant * 8 - sen * 24) * l_mid),
+                                      (int)((58 - sen * 24) * l_mid));
+                uint32_t c_hi   = rgb((int)((78 + sen * 86) * l_hi),
+                                      (int)((162 + p->variant * 8 - sen * 42) * l_hi),
+                                      (int)((76 - sen * 30) * l_hi));
 
-                    for (int d = 1; d <= reach; d++) {
-                        int ly = sy - 1 + (d >= 3 ? droop : 0);
-                        put_px(fb, W, H, sx - d, ly, lc_top);
-                        put_px(fb, W, H, sx + d, ly, lc_top);
-                        if (d <= reach - 1) {
-                            put_px(fb, W, H, sx - d, ly + 1, lc_bot);
-                            put_px(fb, W, H, sx + d, ly + 1, lc_bot);
+                int blades = 2 + (p->variant & 1);
+                for (int b = 0; b < blades; b++) {
+                    float b_frac = (b == 0) ? 1.0f : ((b == 1) ? 0.78f : 0.62f);
+                    int b_segs = (int)(p->height * b_frac);
+                    float bx0 = p->x + (float)(b - 1) * 2.0f;
+                    float curl = (b == 0 ? 1.0f : (b == 1 ? -1.1f : 0.7f));
+                    for (int k = 0; k < b_segs; k++) {
+                        float f = (float)k / fmaxf(1.0f, (float)b_segs);
+                        float sway = sinf(t * 0.95f + p->phase + f * 2.2f + b * 0.7f) * (3.8f * sway_mul * f * f)
+                                   + curl * (3.2f * f * f);
+                        int px = (int)roundf(bx0 + sway);
+                        int py = (int)roundf(base_y - (float)k);
+                        if (py <= wl + 1) break;
+
+                        uint32_t col = (f > 0.72f) ? c_hi : ((f > 0.25f) ? c_mid : c_dark);
+                        put_px(fb, W, H, px, py, col);
+                        if (f < 0.75f) {
+                            put_px(fb, W, H, px + 1, py, (f > 0.45f) ? c_mid : c_dark);
                         }
                     }
                 }
-            }
-            float top_sway = sinf(t * 0.85f + p->phase + 1.8f) * (2.6f * sway_mul);
-            int tx = (int)roundf(p->x + top_sway);
-            int ty = (int)roundf(base_y - (float)segs);
-            if (ty > wl + 2) {
-                put_px(fb, W, H, tx, ty, c_hi);
-                put_px(fb, W, H, tx - 1, ty, c_hi);
-                put_px(fb, W, H, tx + 1, ty, c_hi);
+            } else if (p->kind == PLANT_STEM) {
+                /* Sun-loving Rotala: bright lime-green lower stem, sunlit coral-rose crown blush */
+                float dark_r = (24 + sen * 66) * l_dark;
+                float dark_g = (66 + p->variant * 6 - sen * 12) * l_dark;
+                float dark_b = (32 - sen * 14) * l_dark;
+
+                float mid_r  = (42 + sen * 88) * l_mid;
+                float mid_g  = (114 + p->variant * 8 - sen * 24) * l_mid;
+                float mid_b  = (44 - sen * 20) * l_mid;
+
+                float hi_r   = (86 + sen * 80) * l_hi;
+                float hi_g   = (168 + p->variant * 7 - sen * 42) * l_hi;
+                float hi_b   = (62 - sen * 26) * l_hi;
+
+                uint32_t c_dark = rgb((int)dark_r, (int)dark_g, (int)dark_b);
+                uint32_t c_mid  = rgb((int)mid_r, (int)mid_g, (int)mid_b);
+                uint32_t c_hi   = rgb((int)hi_r, (int)hi_g, (int)hi_b);
+
+                float blush = clampf((s->ambient_light - 0.50f) / 0.40f, 0.0f, 1.0f)
+                            * clampf(1.0f - sen / 0.40f, 0.0f, 1.0f);
+                float blush_hi_r  = 212.0f * l_hi;
+                float blush_hi_g  = 118.0f * l_hi;
+                float blush_hi_b  =  96.0f * l_hi;
+                float blush_mid_r = 166.0f * l_mid;
+                float blush_mid_g =  86.0f * l_mid;
+                float blush_mid_b =  74.0f * l_mid;
+
+                for (int k = 0; k < segs; k++) {
+                    float f = (float)k / fmaxf(1.0f, (float)segs);
+                    float sway = sinf(t * 0.85f + p->phase + f * 1.8f) * (2.6f * sway_mul * f * f);
+                    int sx = (int)roundf(p->x + sway);
+                    int sy = (int)roundf(base_y - (float)k);
+                    if (sy <= wl + 1) break;
+
+                    float tf = clampf((f - 0.60f) / 0.38f, 0.0f, 1.0f) * blush;
+                    uint32_t stem_col = (tf > 0.25f)
+                        ? rgb((int)(dark_r + (blush_mid_r * 0.70f - dark_r) * tf),
+                              (int)(dark_g + (blush_mid_g * 0.70f - dark_g) * tf),
+                              (int)(dark_b + (blush_mid_b * 0.70f - dark_b) * tf))
+                        : c_dark;
+                    put_px(fb, W, H, sx, sy, stem_col);
+
+                    if (k >= 4 && (k % 4 == 0)) {
+                        int reach = (f > 0.85f) ? 2 : 4;
+                        int droop = (k % 8 == 0) ? 1 : 0;
+                        uint32_t lc_top, lc_bot;
+                        if (tf > 0.05f) {
+                            lc_top = rgb((int)(hi_r  + (blush_hi_r  - hi_r)  * tf),
+                                         (int)(hi_g  + (blush_hi_g  - hi_g)  * tf),
+                                         (int)(hi_b  + (blush_hi_b  - hi_b)  * tf));
+                            lc_bot = rgb((int)(mid_r + (blush_mid_r - mid_r) * tf),
+                                         (int)(mid_g + (blush_mid_g - mid_g) * tf),
+                                         (int)(mid_b + (blush_mid_b - mid_b) * tf));
+                        } else {
+                            lc_top = (f > 0.55f) ? c_hi : c_mid;
+                            lc_bot = (f > 0.55f) ? c_mid : c_dark;
+                        }
+
+                        for (int d = 1; d <= reach; d++) {
+                            int ly = sy - 1 + (d >= 3 ? droop : 0);
+                            put_px(fb, W, H, sx - d, ly, lc_top);
+                            put_px(fb, W, H, sx + d, ly, lc_top);
+                            if (d <= reach - 1) {
+                                put_px(fb, W, H, sx - d, ly + 1, lc_bot);
+                                put_px(fb, W, H, sx + d, ly + 1, lc_bot);
+                            }
+                        }
+                    }
+                }
+                float top_sway = sinf(t * 0.85f + p->phase + 1.8f) * (2.6f * sway_mul);
+                int tx = (int)roundf(p->x + top_sway);
+                int ty = (int)roundf(base_y - (float)segs);
+                if (ty > wl + 2) {
+                    uint32_t crown = (blush > 0.05f)
+                        ? rgb((int)(hi_r + (blush_hi_r - hi_r) * blush),
+                              (int)(hi_g + (blush_hi_g - hi_g) * blush),
+                              (int)(hi_b + (blush_hi_b - hi_b) * blush))
+                        : c_hi;
+                    put_px(fb, W, H, tx, ty, crown);
+                    put_px(fb, W, H, tx - 1, ty, crown);
+                    put_px(fb, W, H, tx + 1, ty, crown);
+                }
+            } else if (p->kind == PLANT_CRYPT) {
+                /* Shade-tolerant Cryptocoryne: low broad wavy olive-bronze rosette */
+                int bronze = (p->variant == 1) ? 18 : ((p->variant == 2) ? 10 : 0);
+                uint32_t c_dark = rgb((int)((30 + bronze + sen * 52) * l_dark),
+                                      (int)((54 - bronze / 2 + sen * 4 - sen * 12) * l_dark),
+                                      (int)((26 - sen * 10) * l_dark));
+                uint32_t c_mid  = rgb((int)((52 + bronze + sen * 68) * l_mid),
+                                      (int)((88 - bronze / 2 + (p->variant == 0 ? 8 : 0) - sen * 20) * l_mid),
+                                      (int)((36 - sen * 14) * l_mid));
+                uint32_t c_vein = rgb((int)((88 + bronze + sen * 58) * l_hi),
+                                      (int)((124 - bronze / 3 - sen * 26) * l_hi),
+                                      (int)((52 - sen * 16) * l_hi));
+
+                int n_leaves = (p->height > 16.0f) ? 6 : 4;
+                for (int l = 0; l < n_leaves; l++) {
+                    float spread = ((float)l / fmaxf(1.0f, (float)(n_leaves - 1))) * 2.0f - 1.0f; /* -1..+1 */
+                    float arch_len = p->height * (0.76f + 0.24f * (1.0f - fabsf(spread) * 0.55f));
+                    int steps = (int)fmaxf(5.0f, arch_len * 1.25f);
+                    float max_dx = spread * (p->height * 0.78f + 3.0f);
+                    float max_dy = arch_len * (0.95f - 0.28f * fabsf(spread));
+
+                    for (int k = 0; k <= steps; k++) {
+                        float f = (float)k / (float)steps;
+                        /* Arched parabolic leaf trajectory with gentle Cryptocoryne undulation */
+                        float sway = sinf(t * 0.52f + p->phase + (float)l * 0.85f) * (1.1f * sway_mul * f * f);
+                        float lx = p->x + max_dx * (0.45f * f + 0.55f * f * f) + sway;
+                        float ly = base_y - max_dy * sinf(f * 1.65f);
+                        int px = (int)roundf(lx);
+                        int py = (int)roundf(ly);
+                        if (py <= wl + 2 || py >= H - 1) continue;
+
+                        if (f < 0.22f) {
+                            /* Narrow petiole stalk at base */
+                            put_px(fb, W, H, px, py, c_dark);
+                        } else {
+                            /* Broad wavy spade blade: widest near f=0.55, tapering at tip */
+                            float width_env = sinf(((f - 0.20f) / 0.80f) * 3.14159f);
+                            int half_w = (width_env > 0.62f && p->height > 11.0f) ? 2 :
+                                         ((width_env > 0.24f) ? 1 : 0);
+                            int ripple = (sinf(f * 11.0f + p->phase + (float)l * 1.7f) > 0.35f) ? 1 : 0;
+
+                            /* Midrib highlight */
+                            put_px(fb, W, H, px, py, (f < 0.82f) ? c_vein : c_mid);
+                            for (int w = 1; w <= half_w; w++) {
+                                uint32_t col = (w == half_w) ? c_dark : c_mid;
+                                put_px(fb, W, H, px - w, py + (w == half_w ? ripple : 0), col);
+                                put_px(fb, W, H, px + w, py - (w == half_w ? ripple : 0), col);
+                                if (w == 1) {
+                                    put_px(fb, W, H, px, py + 1, c_mid);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                /* PLANT_MOSS: creeping benthic Java moss cushion hugging the contoured substrate */
+                uint32_t c_deep = rgb((int)((16 + sen * 46) * l_dark),
+                                      (int)((54 + p->variant * 4 - sen * 10) * l_dark),
+                                      (int)((24 - sen * 8) * l_dark));
+                uint32_t c_core = rgb((int)((28 + sen * 62) * l_mid),
+                                      (int)((88 + p->variant * 6 - sen * 18) * l_mid),
+                                      (int)((34 - sen * 12) * l_mid));
+                uint32_t c_tip  = rgb((int)((68 + sen * 68) * l_hi),
+                                      (int)((146 + p->variant * 7 - sen * 34) * l_hi),
+                                      (int)((48 - sen * 18) * l_hi));
+
+                float rx = clampf(p->height * 1.45f, 4.5f, 18.0f);
+                float ry = clampf(p->height, 3.0f, 13.0f);
+                int ix_rad = (int)ceilf(rx);
+                int base_id = i * 31 + p->variant * 7;
+
+                for (int dx = -ix_rad; dx <= ix_rad; dx++) {
+                    int px = (int)roundf(p->x) + dx;
+                    if (px < 1 || px >= W - 1) continue;
+                    float nx = (float)dx / rx;
+                    if (nx * nx >= 1.0f) continue;
+
+                    float dome = sqrtf(1.0f - nx * nx);
+                    float tuft = 0.78f + 0.22f * sinf((float)dx * 0.72f + p->phase * 1.9f);
+                    int ch = (int)roundf(ry * dome * tuft);
+                    if (ch < 1) continue;
+
+                    int floor_y = (int)floorf(sim_substrate_y_at(s, (float)px));
+                    float tip_sway = sinf(t * 0.65f + p->phase + (float)dx * 0.25f) * (0.7f * sway_mul);
+
+                    for (int dy = 0; dy <= ch; dy++) {
+                        float f = (float)dy / fmaxf(1.0f, (float)ch);
+                        int draw_x = px + ((f > 0.65f) ? (int)roundf(tip_sway) : 0);
+                        int draw_y = floor_y - dy;
+                        if (draw_y <= wl + 2 || draw_y >= H - 1) continue;
+
+                        uint32_t mh = hash2d(px + base_id, dy * 17 + base_id);
+                        /* Feathery irregular outer rim */
+                        if (dy == ch && (mh & 3U) == 0) continue;
+
+                        uint32_t col;
+                        if (dy >= ch - 1 && (mh & 3U) != 3) {
+                            col = c_tip;
+                        } else if (f < 0.30f || (mh & 7U) == 0) {
+                            col = c_deep;
+                        } else {
+                            col = c_core;
+                        }
+                        put_px(fb, W, H, draw_x, draw_y, col);
+                    }
+                }
             }
         }
     }
@@ -461,11 +620,11 @@ static void render_substrate_and_worms(uint32_t *fb, const Sim *s) {
 
     for (int i = 0; i < MAX_PLANTS; i++) {
         const Plant *p = &s->plants[i];
-        if (!p->active) continue;
+        if (!p->active || p->kind == PLANT_MOSS) continue; /* Moss uses shallow surface rhizoids */
         int sx = (int)roundf(p->x);
         int sy = (int)roundf(sim_substrate_y_at(s, p->x));
         int depth = (int)p->root_depth;
-        int branches = 2 + (p->variant & 1);
+        int branches = (p->kind == PLANT_CRYPT) ? 3 : (2 + (p->variant & 1));
         for (int b = 0; b < branches; b++) {
             int cx = sx + (b - 1);
             int cy = sy + 1;
@@ -509,6 +668,16 @@ static void render_substrate_and_worms(uint32_t *fb, const Sim *s) {
                          (int)(152 * light_mul), (int)(164 * light_mul), (int)(102 * light_mul), 0.72f);
                 blend_px(fb, W, H, px + 1, py,
                          (int)(116 * light_mul), (int)(130 * light_mul), (int)(78 * light_mul), 0.64f);
+                break;
+            case PROP_RHIZOME_CRYPT:
+                blend_px(fb, W, H, px, py,
+                         (int)(134 * light_mul), (int)(122 * light_mul), (int)(76 * light_mul), 0.76f);
+                blend_px(fb, W, H, px + 1, py,
+                         (int)(104 * light_mul), (int)(92 * light_mul), (int)(56 * light_mul), 0.66f);
+                break;
+            case PROP_MOSS_SPORE:
+                blend_px(fb, W, H, px, py,
+                         (int)(54 * light_mul), (int)(112 * light_mul), (int)(46 * light_mul), 0.82f);
                 break;
             case PROP_TURION:
                 blend_px(fb, W, H, px, py,

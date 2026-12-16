@@ -203,6 +203,10 @@ void light_update(LightController *lc, const BrightnessSensor *bs,
     if (lc->use_wall_clock && fabsf(sim_speed - 1.0f) < 0.01f) {
         lc->virtual_seconds = wall_clock_year_seconds();
     } else {
+        if (sim_speed > 0.0f && fabsf(sim_speed - 1.0f) >= 0.01f && dt_sim != 0.0) {
+            /* Fast-forwarding diverges from wall time; stay at virtual time when returning to 1x (press C to resync) */
+            lc->use_wall_clock = false;
+        }
         lc->virtual_seconds += dt_sim;
     }
     recompute_light(lc, bs, cloud_cover);
