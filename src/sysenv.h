@@ -44,4 +44,13 @@ typedef struct {
 void sysenv_init(SysEnv *se, bool enabled);
 void sysenv_update(SysEnv *se, double dt_real);
 
+void sysenv_set_temp_override(SysEnv *se, float temp_c);
+void sysenv_set_load_override(SysEnv *se, float load);
+void sysenv_set_ac_override(SysEnv *se, bool on_ac);
+
+/* Convert Celsius temperature to normalized [0, 1] heat and read display temperature for HUD. */
+float sysenv_temp_to_heat(float temp_c);
+float sysenv_display_temp_c(const SysEnv *se);
+bool  sysenv_is_active(const SysEnv *se);
+
 #endif /* DESKARIUM_SYSENV_H */

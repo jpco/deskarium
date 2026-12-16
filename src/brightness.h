@@ -11,7 +11,6 @@ typedef struct {
 
     float raw_brightness;     /* [0.0, 1.0] direct reading from backlight */
     float smoothed_raw;       /* exponentially smoothed raw brightness */
-    float bio_light;          /* [0.18, 1.0] mapped ecological light level */
 
     bool override_enabled;
     float override_value;     /* [0.0, 1.0] */
@@ -23,6 +22,8 @@ void brightness_init(BrightnessSensor *bs);
 void brightness_update(BrightnessSensor *bs, double dt_real);
 void brightness_set_override(BrightnessSensor *bs, float value);
 void brightness_clear_override(BrightnessSensor *bs);
-float brightness_get_light(const BrightnessSensor *bs);
+
+/* Gamma-lift raw [0, 1] display brightness so typical 25-50% laptop levels read naturally. */
+float brightness_lift_raw(float raw);
 
 #endif /* DESKARIUM_BRIGHTNESS_H */

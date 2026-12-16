@@ -1,7 +1,6 @@
 #include "backends.h"
 
 #include <SDL3/SDL.h>
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -22,6 +21,68 @@ static bool recreate_buffers(SDL_Renderer *ren, int w, int h,
     *tex_io = new_tex;
     *fb_io = new_fb;
     return true;
+}
+
+static void handle_key_event(SDL_Keycode key, Sim *sim, BrightnessSensor *bs,
+                             LightController *lc, RenderOptions *opt,
+                             int *pixel_size, uint64_t *seed_counter, bool *running) {
+    switch (key) {
+        case SDLK_ESCAPE:
+        case SDLK_Q:
+            *running = false;
+            break;
+        case SDLK_H:
+        case SDLK_TAB:
+            opt->show_hud = !opt->show_hud;
+            break;
+        case SDLK_SPACE:
+            opt->paused = !opt->paused;
+            break;
+        case SDLK_1: opt->sim_speed = 1.0f;   break;
+        case SDLK_2: opt->sim_speed = 10.0f;  break;
+        case SDLK_3: opt->sim_speed = 60.0f;  break;
+        case SDLK_4: opt->sim_speed = 300.0f; break;
+        case SDLK_LEFTBRACKET: {
+            float cur = bs->override_enabled ? bs->override_value : bs->smoothed_raw;
+            brightness_set_override(bs, cur - 0.10f);
+            break;
+        }
+        case SDLK_RIGHTBRACKET: {
+            float cur = bs->override_enabled ? bs->override_value : bs->smoothed_raw;
+            brightness_set_override(bs, cur + 0.10f);
+            break;
+        }
+        case SDLK_L:
+            brightness_clear_override(bs);
+            break;
+        case SDLK_COMMA:
+            light_shift_hours(lc, -1.0f);
+            break;
+        case SDLK_PERIOD:
+            light_shift_hours(lc, 1.0f);
+            break;
+        case SDLK_S:
+            light_shift_days(lc, 30.0f);
+            break;
+        case SDLK_C:
+            light_use_wall_clock(lc);
+            break;
+        case SDLK_MINUS:
+            if (*pixel_size > 2) (*pixel_size)--;
+            break;
+        case SDLK_EQUALS:
+            if (*pixel_size < 10) (*pixel_size)++;
+            break;
+        case SDLK_B:
+            opt->boost_biofilm = !opt->boost_biofilm;
+            break;
+        case SDLK_R:
+            *seed_counter += 1337ULL;
+            sim_init_sized(sim, sim->width, sim->height, *seed_counter);
+            break;
+        default:
+            break;
+    }
 }
 
 int run_sdl_backend(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightController *lc, const AppConfig *cfg) {
@@ -60,21 +121,11 @@ int run_sdl_backend(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightController 
         return 1;
     }
 
-    RenderOptions opt = {
-        .show_hud = cfg->show_hud,
-        .paused = false,
-        .boost_biofilm = false,
-        .draw_frame = true,
-        .sim_speed = cfg->sim_speed > 0.0f ? cfg->sim_speed : 1.0f,
-        .has_bg_color = cfg->has_bg_color,
-        .bg_r = cfg->bg_r, .bg_g = cfg->bg_g, .bg_b = cfg->bg_b,
-        .has_water_color = cfg->has_water_color,
-        .water_r = cfg->water_r, .water_g = cfg->water_g, .water_b = cfg->water_b,
-        .sysenv = se
-    };
+    RenderOptions opt;
+    app_init_render_options(&opt, cfg, se, true);
 
     int target_fps = (cfg->fps > 0) ? cfg->fps : 30;
-    uint64_t frame_ns = (uint64_t)(1000000000ULL / (uint64_t)target_fps);
+    uint64_t frame_ns = 1000000000ULL / (uint64_t)target_fps;
     uint64_t last_ns = SDL_GetTicksNS();
     int64_t last_wall = (int64_t)time(NULL);
     double autosave_accum = 0.0;
@@ -89,71 +140,7 @@ int run_sdl_backend(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightController 
             if (ev.type == SDL_EVENT_QUIT) {
                 running = false;
             } else if (ev.type == SDL_EVENT_KEY_DOWN) {
-                switch (ev.key.key) {
-                    case SDLK_ESCAPE:
-                    case SDLK_Q:
-                        running = false;
-                        break;
-                    case SDLK_H:
-                    case SDLK_TAB:
-                        opt.show_hud = !opt.show_hud;
-                        break;
-                    case SDLK_SPACE:
-                        opt.paused = !opt.paused;
-                        break;
-                    case SDLK_1:
-                        opt.sim_speed = 1.0f;
-                        break;
-                    case SDLK_2:
-                        opt.sim_speed = 10.0f;
-                        break;
-                    case SDLK_3:
-                        opt.sim_speed = 60.0f;
-                        break;
-                    case SDLK_4:
-                        opt.sim_speed = 300.0f;
-                        break;
-                    case SDLK_LEFTBRACKET: {
-                        float cur = bs->override_enabled ? bs->override_value : bs->smoothed_raw;
-                        brightness_set_override(bs, cur - 0.10f);
-                        break;
-                    }
-                    case SDLK_RIGHTBRACKET: {
-                        float cur = bs->override_enabled ? bs->override_value : bs->smoothed_raw;
-                        brightness_set_override(bs, cur + 0.10f);
-                        break;
-                    }
-                    case SDLK_L:
-                        brightness_clear_override(bs);
-                        break;
-                    case SDLK_COMMA:
-                        light_shift_hours(lc, -1.0f);
-                        break;
-                    case SDLK_PERIOD:
-                        light_shift_hours(lc, 1.0f);
-                        break;
-                    case SDLK_S:
-                        light_shift_days(lc, 30.0f);
-                        break;
-                    case SDLK_C:
-                        light_use_wall_clock(lc);
-                        break;
-                    case SDLK_MINUS:
-                        if (pixel_size > 2) pixel_size--;
-                        break;
-                    case SDLK_EQUALS:
-                        if (pixel_size < 10) pixel_size++;
-                        break;
-                    case SDLK_B:
-                        opt.boost_biofilm = !opt.boost_biofilm;
-                        break;
-                    case SDLK_R:
-                        seed_counter += 1337ULL;
-                        sim_init_sized(sim, sim->width, sim->height, seed_counter);
-                        break;
-                    default:
-                        break;
-                }
+                handle_key_event(ev.key.key, sim, bs, lc, &opt, &pixel_size, &seed_counter, &running);
             }
         }
 
@@ -163,11 +150,12 @@ int run_sdl_backend(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightController 
         int target_w = sim->width, target_h = sim->height;
         sim_compute_dims(out_w, out_h, pixel_size, &target_w, &target_h);
         if (target_w != sim->width || target_h != sim->height) {
-            if (sim_resize(sim, target_w, target_h)) {
-                if (recreate_buffers(ren, sim->width, sim->height, &tex, &fb)) {
-                    fb_w = sim->width;
-                    fb_h = sim->height;
-                }
+            sim_resize(sim, target_w, target_h);
+        }
+        if (fb_w != sim->width || fb_h != sim->height) {
+            if (recreate_buffers(ren, sim->width, sim->height, &tex, &fb)) {
+                fb_w = sim->width;
+                fb_h = sim->height;
             }
         }
 
@@ -176,34 +164,9 @@ int run_sdl_backend(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightController 
         if (dt_real > 0.25) dt_real = 0.25;
         if (dt_real < 0.001) dt_real = 0.001;
 
-        /* Detect system suspend/resume while running live */
-        int64_t now_wall = (int64_t)time(NULL);
-        if (!opt.paused && !cfg->no_catchup && lc->use_wall_clock && (now_wall - last_wall) >= 30) {
-            double caught = state_catchup(sim, lc->latitude_deg, lc->solar_blend,
-                                          last_wall, now_wall, cfg->max_catchup_hours * 3600.0);
-            if (caught > 0.0) {
-                fprintf(stderr, "deskarium: caught up %.1f min after suspend\n", caught / 60.0);
-            }
-        }
-        last_wall = now_wall;
-
-        brightness_update(bs, dt_real);
-        sysenv_update(se, dt_real);
-        light_set_ac_power(lc, se->on_ac);
-        sim_set_sysenv(sim, se->smoothed_heat, se->smoothed_load, se->on_ac);
-        double dt_sim = opt.paused ? 0.0 : (dt_real * (double)opt.sim_speed);
-        light_update(lc, bs, dt_sim, opt.paused ? 0.0f : opt.sim_speed, sim->weather_cloud);
-        if (!opt.paused) {
-            sim_step(sim, (float)dt_sim, lc->state.ambient_light, lc->state.season_temp);
-        }
-
-        if (cfg->persist && cfg->state_path[0] != '\0') {
-            autosave_accum += dt_real;
-            if (autosave_accum >= cfg->autosave_seconds) {
-                autosave_accum = 0.0;
-                state_save(cfg->state_path, sim, now_wall);
-            }
-        }
+        app_check_suspend_catchup(sim, lc, cfg, &last_wall, opt.paused);
+        app_step_sensors_and_sim(sim, bs, se, lc, dt_real, opt.sim_speed, opt.paused);
+        app_check_autosave(sim, cfg, dt_real, &autosave_accum, last_wall);
 
         if (fb_w == sim->width && fb_h == sim->height) {
             render_tank(fb, sim, bs, &lc->state, &opt);
@@ -218,9 +181,7 @@ int run_sdl_backend(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightController 
         uint64_t elapsed = SDL_GetTicksNS() - frame_start;
         if (elapsed < frame_ns) {
             uint32_t delay_ms = (uint32_t)((frame_ns - elapsed) / 1000000ULL);
-            if (delay_ms > 0) {
-                SDL_Delay(delay_ms);
-            }
+            if (delay_ms > 0) SDL_Delay(delay_ms);
         }
     }
 

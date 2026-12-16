@@ -8,7 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define DESKARIUM_STATE_VERSION 5
+#define DESKARIUM_STATE_VERSION 6
 
 /* Resolve default XDG state path (~/.local/state/deskarium/tank.state).
  * Returns true on success. */
@@ -17,7 +17,7 @@ bool state_default_path(char *buf, size_t buf_len);
 /* Atomically save full tank simulation state in human-readable text format. */
 bool state_save(const char *path, const Sim *sim, int64_t saved_unix_time);
 
-/* Load tank simulation state from path.
+/* Load tank simulation state from path (supports v1..v6).
  * On success, populates *sim and *saved_unix_time_out and returns true. */
 bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out);
 

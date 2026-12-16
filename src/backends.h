@@ -53,6 +53,18 @@ typedef struct {
     bool sim_battery;
 } AppConfig;
 
+/* Shared runtime helpers used across SDL, Wayland, and headless loops */
+void app_init_render_options(RenderOptions *opt, const AppConfig *cfg,
+                             const SysEnv *se, bool draw_frame);
+void app_step_sensors_and_sim(Sim *sim, BrightnessSensor *bs, SysEnv *se,
+                              LightController *lc, double dt_real,
+                              float sim_speed, bool paused);
+void app_check_suspend_catchup(Sim *sim, const LightController *lc,
+                               const AppConfig *cfg, int64_t *last_wall,
+                               bool paused);
+void app_check_autosave(const Sim *sim, const AppConfig *cfg, double dt_real,
+                        double *autosave_accum, int64_t now_wall);
+
 int run_sdl_backend(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightController *lc, const AppConfig *cfg);
 int run_wayland_backend(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightController *lc, const AppConfig *cfg);
 

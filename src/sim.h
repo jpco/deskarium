@@ -37,7 +37,8 @@ typedef enum {
     PLANT_VAL   = 0, /* Mid-light ribbon-like Vallisneria grass (canopy) */
     PLANT_STEM  = 1, /* Sun-loving fast Rotala/Elodea stem plant (canopy) */
     PLANT_CRYPT = 2, /* Shade-tolerant slow Cryptocoryne rosette (understory) */
-    PLANT_MOSS  = 3  /* Ultra-low-light creeping Java moss cushion (benthic carpet) */
+    PLANT_MOSS  = 3, /* Ultra-low-light creeping Java moss cushion (benthic carpet) */
+    PLANT_KIND_COUNT = 4
 } PlantKind;
 
 typedef struct {
@@ -93,7 +94,6 @@ typedef struct {
     float age;
     float max_age;
     float egg_timer;
-    bool on_glass;     /* True = visibly crawling on front glass pane */
     bool estivating;   /* Retracted into shell at low metabolism during scarcity/stress */
     uint8_t shell_tint;
 } Snail;
@@ -103,7 +103,7 @@ typedef struct {
     float x;
     float y;
     float timer;       /* Counts down to hatching */
-    uint8_t count;     /* 2..4 tiny eggs in jelly clutch */
+    uint8_t count;     /* 1..3 tiny eggs in jelly clutch */
 } EggClutch;
 
 typedef struct {
@@ -159,6 +159,12 @@ typedef struct {
     float hop_timer;
 } Microfauna;
 
+typedef enum {
+    HYDRA_ANCHOR_GLASS    = 0, /* Attached directly to glass or driftwood */
+    HYDRA_ANCHOR_PLANT    = 1, /* Attached to plants[anchor_idx] */
+    HYDRA_ANCHOR_DUCKWEED = 2  /* Hanging from duckweed[anchor_idx] roots */
+} HydraAnchor;
+
 typedef struct {
     bool active;
     float x;
@@ -170,8 +176,9 @@ typedef struct {
     float max_age;
     float phase;
     float digest_flash;/* Visual pulse after catching prey */
-    int plant_idx;     /* >=0 if anchored on a plant stem, -1 if on glass */
-    float plant_frac;  /* Height fraction along host plant */
+    HydraAnchor anchor_kind;
+    int anchor_idx;    /* Host slot index into plants[] or duckweed[], or -1 */
+    float anchor_frac; /* Height/root fraction along host */
 } Hydra;
 
 typedef struct {
@@ -201,7 +208,8 @@ typedef enum {
     PROP_EPHIPPIUM     = 4, /* Microfauna resting egg / ephippium */
     PROP_HYDRA_CYST    = 5, /* Hardened thecate Hydra resting cyst */
     PROP_RHIZOME_CRYPT = 6, /* Shade-tolerant Cryptocoryne corm */
-    PROP_MOSS_SPORE    = 7  /* Creeping Java moss fragment/spore */
+    PROP_MOSS_SPORE    = 7, /* Creeping Java moss fragment/spore */
+    PROP_KIND_COUNT    = 8
 } PropaguleKind;
 
 typedef struct {
@@ -251,7 +259,7 @@ typedef struct {
     float o2;          /* Dissolved oxygen [0, 1.4], ~0.8 healthy */
     float ammonia;     /* NH3/NH4+ from mineralization & waste [0, 1.5] */
     float nitrate;     /* NO3- from aerobic nitrification [0, 1.5] */
-    float nitrifiers;  /* Slow-adapting nitrifying bacteria pool [0.08, 1.0] */
+    float nitrifiers;  /* Slow-adapting nitrifying bacteria pool [0.18, 1.0] */
     float detritus;    /* Unmineralized organic matter [0, 2.0] */
     float water_algae; /* Suspended microalgae density [0, 1.0] */
 } Cell;
@@ -263,7 +271,6 @@ typedef struct {
     float avg_detritus;
     float avg_water_algae;
     float avg_biofilm;
-    float total_plant_biomass;
     int plants;
     int duckweed;
     int worms;
@@ -284,7 +291,7 @@ typedef struct {
     float season_temp;     /* Lagged seasonal warmth [0=winter, 1=summer] */
 
     /* Slow stochastic weather (cloudiness) & deep soil turnover */
-    float weather_cloud;   /* Current cloud cover [0.0 = clear, 0.72 = heavy overcast] */
+    float weather_cloud;   /* Current cloud cover [0.0 = clear, 0.75 = heavy overcast] */
     float weather_target;  /* Target cloudiness for slow drift */
     float weather_timer;   /* Seconds until picking a new weather regime */
     float soil_pulse_timer;/* Countdown to next localized substrate nutrient/gas release */
@@ -310,12 +317,13 @@ typedef struct {
     int num_wood;
 
     /* Dynamically allocated spatial fields */
-    float *substrate_y;    /* [width] */
-    float *strata_offset;  /* [width] */
-    Cell  *grid;           /* [grid_w * grid_h] */
-    Cell  *grid_tmp;       /* [grid_w * grid_h] */
-    float *biofilm;        /* [bio_w * bio_h] */
-    float *surface_shade;  /* [grid_w] */
+    float   *substrate_y;   /* [width] */
+    float   *strata_offset; /* [width] */
+    Cell    *grid;          /* [grid_w * grid_h] */
+    Cell    *grid_tmp;      /* [grid_w * grid_h] */
+    float   *biofilm;       /* [bio_w * bio_h] */
+    uint8_t *foliage_shade; /* [bio_w * bio_h] scratch buffer for front-glass foliage shade */
+    float   *surface_shade; /* [grid_w] */
 
     Plant plants[MAX_PLANTS];
     Duckweed duckweed[MAX_DUCKWEED];
@@ -340,7 +348,6 @@ typedef struct {
  * at the requested physical pixel_size. */
 void sim_compute_dims(int out_w, int out_h, int pixel_size, int *tw_out, int *th_out);
 
-void sim_init(Sim *s, uint64_t seed);
 void sim_init_sized(Sim *s, int width, int height, uint64_t seed);
 bool sim_resize(Sim *s, int new_w, int new_h);
 void sim_destroy(Sim *s);
@@ -354,11 +361,13 @@ void sim_step(Sim *s, float dt, float ambient_light, float season_temp);
 void sim_step_coarse(Sim *s, float dt, float ambient_light, float season_temp, float max_substep);
 float sim_substrate_y_at(const Sim *s, float x);
 
-/* Hardscape geometry queries (shared between simulation physics and pixel-art renderer) */
-float sim_rock_top_y(const Rock *r, float x);
+/* Hardscape geometry queries (shared between simulation physics, state migration, and renderer) */
+bool  sim_rock_top_y(const Rock *r, float x, float *y_out);
 bool  sim_point_in_rock(const Sim *s, float x, float y);
 bool  sim_rock_blocks_root(const Sim *s, float x);
-float sim_wood_seg_dist(const WoodSeg *w, float x, float y, float *t_out, float *r_out);
+bool  sim_rock_push_out_x(const Sim *s, float *x_io, float min_x, float max_x, float pad);
+bool  sim_wood_seg_dist(const WoodSeg *w, float x, float y,
+                        float *dist_out, float *t_out, float *r_out);
 bool  sim_point_on_wood(const Sim *s, float x, float y, int *seg_idx);
 float sim_surface_y_at(const Sim *s, float x, bool *on_hardscape);
 void  sim_generate_hardscape(Sim *s);

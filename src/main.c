@@ -1,6 +1,9 @@
 #include "backends.h"
+#include "util.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,6 +21,70 @@ static bool parse_hex_color(const char *str, uint8_t *r, uint8_t *g, uint8_t *b)
     *r = (uint8_t)((val >> 16) & 0xFFU);
     *g = (uint8_t)((val >> 8)  & 0xFFU);
     *b = (uint8_t)(val & 0xFFU);
+    return true;
+}
+
+static const char *require_arg(int argc, char **argv, int *i) {
+    if (*i + 1 >= argc) {
+        fprintf(stderr, "deskarium: option '%s' requires an argument\n", argv[*i]);
+        return NULL;
+    }
+    return argv[++(*i)];
+}
+
+static bool parse_int_opt(int argc, char **argv, int *i, int *out) {
+    const char *opt = argv[*i];
+    const char *val = require_arg(argc, argv, i);
+    if (!val) return false;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(val, &end, 10);
+    if (errno != 0 || end == val || *end != '\0' || v < INT_MIN || v > INT_MAX) {
+        fprintf(stderr, "deskarium: invalid integer '%s' for %s\n", val, opt);
+        return false;
+    }
+    *out = (int)v;
+    return true;
+}
+
+static bool parse_u64_opt(int argc, char **argv, int *i, uint64_t *out) {
+    const char *opt = argv[*i];
+    const char *val = require_arg(argc, argv, i);
+    if (!val) return false;
+    if (*val == '-') {
+        fprintf(stderr, "deskarium: invalid seed '%s' for %s\n", val, opt);
+        return false;
+    }
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(val, &end, 10);
+    if (errno != 0 || end == val || *end != '\0') {
+        fprintf(stderr, "deskarium: invalid integer '%s' for %s\n", val, opt);
+        return false;
+    }
+    *out = (uint64_t)v;
+    return true;
+}
+
+static bool parse_double_opt(int argc, char **argv, int *i, double *out) {
+    const char *opt = argv[*i];
+    const char *val = require_arg(argc, argv, i);
+    if (!val) return false;
+    errno = 0;
+    char *end = NULL;
+    double v = strtod(val, &end);
+    if (errno != 0 || end == val || *end != '\0' || !isfinite(v)) {
+        fprintf(stderr, "deskarium: invalid number '%s' for %s\n", val, opt);
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+static bool parse_float_opt(int argc, char **argv, int *i, float *out) {
+    double v = 0.0;
+    if (!parse_double_opt(argc, argv, i, &v)) return false;
+    *out = (float)v;
     return true;
 }
 
@@ -69,6 +136,109 @@ static void print_usage(const char *prog) {
         prog);
 }
 
+/* Returns: 0 = ok, 1 = help printed (exit 0), -1 = error (exit 1) */
+static int parse_args(int argc, char **argv, AppConfig *cfg) {
+    for (int i = 1; i < argc; i++) {
+        const char *arg = argv[i];
+        if (strcmp(arg, "-w") == 0 || strcmp(arg, "--wallpaper") == 0) {
+            cfg->wallpaper_mode = true;
+        } else if (strcmp(arg, "-o") == 0 || strcmp(arg, "--output") == 0) {
+            cfg->output_name = require_arg(argc, argv, &i);
+            if (!cfg->output_name) return -1;
+        } else if (strcmp(arg, "--fps") == 0) {
+            if (!parse_int_opt(argc, argv, &i, &cfg->fps)) return -1;
+        } else if (strcmp(arg, "--pixel-size") == 0 || strcmp(arg, "--scale") == 0) {
+            if (!parse_int_opt(argc, argv, &i, &cfg->pixel_size)) return -1;
+        } else if (strcmp(arg, "--width") == 0) {
+            if (!parse_int_opt(argc, argv, &i, &cfg->init_width)) return -1;
+        } else if (strcmp(arg, "--height") == 0) {
+            if (!parse_int_opt(argc, argv, &i, &cfg->init_height)) return -1;
+        } else if (strcmp(arg, "--speed") == 0) {
+            if (!parse_float_opt(argc, argv, &i, &cfg->sim_speed)) return -1;
+        } else if (strcmp(arg, "--light") == 0) {
+            if (!parse_float_opt(argc, argv, &i, &cfg->light_override)) return -1;
+            cfg->has_light_override = true;
+        } else if (strcmp(arg, "--lat") == 0) {
+            if (!parse_float_opt(argc, argv, &i, &cfg->latitude_deg)) return -1;
+        } else if (strcmp(arg, "--solar-blend") == 0) {
+            if (!parse_float_opt(argc, argv, &i, &cfg->solar_blend)) return -1;
+        } else if (strcmp(arg, "--day") == 0) {
+            if (!parse_int_opt(argc, argv, &i, &cfg->start_day)) return -1;
+            cfg->has_start_clock = true;
+        } else if (strcmp(arg, "--hour") == 0) {
+            if (!parse_float_opt(argc, argv, &i, &cfg->start_hour)) return -1;
+            cfg->has_start_clock = true;
+        } else if (strcmp(arg, "--bg") == 0) {
+            const char *hex = require_arg(argc, argv, &i);
+            if (!hex) return -1;
+            if (!parse_hex_color(hex, &cfg->bg_r, &cfg->bg_g, &cfg->bg_b)) {
+                fprintf(stderr, "deskarium: invalid --bg color '%s' (expected [#]RRGGBB)\n", hex);
+                return -1;
+            }
+            cfg->has_bg_color = true;
+        } else if (strcmp(arg, "--water") == 0) {
+            const char *hex = require_arg(argc, argv, &i);
+            if (!hex) return -1;
+            if (!parse_hex_color(hex, &cfg->water_r, &cfg->water_g, &cfg->water_b)) {
+                fprintf(stderr, "deskarium: invalid --water color '%s' (expected [#]RRGGBB)\n", hex);
+                return -1;
+            }
+            cfg->has_water_color = true;
+        } else if (strcmp(arg, "--no-sys-sensors") == 0) {
+            cfg->no_sys_sensors = true;
+        } else if (strcmp(arg, "--sim-temp") == 0) {
+            if (!parse_float_opt(argc, argv, &i, &cfg->sim_temp_c)) return -1;
+            cfg->has_sim_temp = true;
+        } else if (strcmp(arg, "--sim-load") == 0) {
+            if (!parse_float_opt(argc, argv, &i, &cfg->sim_load)) return -1;
+            cfg->has_sim_load = true;
+        } else if (strcmp(arg, "--sim-battery") == 0) {
+            cfg->sim_battery = true;
+        } else if (strcmp(arg, "--hud") == 0) {
+            cfg->show_hud = true;
+        } else if (strcmp(arg, "--seed") == 0) {
+            if (!parse_u64_opt(argc, argv, &i, &cfg->seed)) return -1;
+        } else if (strcmp(arg, "--persist") == 0) {
+            cfg->persist = true;
+            cfg->persist_flag_set = true;
+        } else if (strcmp(arg, "--no-save") == 0) {
+            cfg->persist = false;
+            cfg->persist_flag_set = true;
+        } else if (strcmp(arg, "--state") == 0) {
+            const char *sp = require_arg(argc, argv, &i);
+            if (!sp) return -1;
+            snprintf(cfg->state_path, sizeof(cfg->state_path), "%s", sp);
+            cfg->persist = true;
+            cfg->persist_flag_set = true;
+        } else if (strcmp(arg, "--reset") == 0) {
+            cfg->reset_state = true;
+        } else if (strcmp(arg, "--restock") == 0) {
+            cfg->restock_guild = require_arg(argc, argv, &i);
+            if (!cfg->restock_guild) return -1;
+        } else if (strcmp(arg, "--no-catchup") == 0) {
+            cfg->no_catchup = true;
+        } else if (strcmp(arg, "--max-catchup") == 0) {
+            if (!parse_double_opt(argc, argv, &i, &cfg->max_catchup_hours)) return -1;
+        } else if (strcmp(arg, "--autosave") == 0) {
+            if (!parse_double_opt(argc, argv, &i, &cfg->autosave_seconds)) return -1;
+            if (cfg->autosave_seconds < 10.0) cfg->autosave_seconds = 10.0;
+        } else if (strcmp(arg, "--headless-sim") == 0) {
+            if (!parse_double_opt(argc, argv, &i, &cfg->headless_seconds)) return -1;
+        } else if (strcmp(arg, "--snapshot") == 0) {
+            cfg->snapshot_path = require_arg(argc, argv, &i);
+            if (!cfg->snapshot_path) return -1;
+        } else if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
+            print_usage(argv[0]);
+            return 1;
+        } else {
+            fprintf(stderr, "Unknown option: %s\n", arg);
+            print_usage(argv[0]);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static int run_headless(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightController *lc, const AppConfig *cfg) {
     double total = cfg->headless_seconds;
     double elapsed = 0.0;
@@ -85,8 +255,8 @@ static int run_headless(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightControl
         if (elapsed >= next_report - 1e-6) {
             const SimStats *st = &sim->stats;
             const LightState *ls = &lc->state;
-            int hh = (int)floorf(ls->hour_of_day);
-            int mm = (int)floorf((ls->hour_of_day - (float)hh) * 60.0f);
+            int hh = 0, mm = 0;
+            hour_to_hhmm(ls->hour_of_day, &hh, &mm);
             printf("%10.0f | %s %02d %02d:%02d | %3.0f%%| %4.2f | %5.2f | %4.2f | %4.2f | %4.2f | %4.2f | %4.2f | %4.2f | %3d %3d %3d %3d %3d %3d %3d %3d %3d %3d\n",
                    elapsed, light_month_abbrev(ls->month), ls->day_of_month, hh, mm,
                    sim->weather_cloud * 100.0f, ls->solar_irradiance, sim->ambient_light,
@@ -109,18 +279,9 @@ static int run_headless(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightControl
     if (cfg->snapshot_path) {
         uint32_t *fb = calloc((size_t)(sim->width * sim->height), sizeof(uint32_t));
         if (fb) {
-            RenderOptions opt = {
-                .show_hud = cfg->show_hud,
-                .paused = false,
-                .boost_biofilm = false,
-                .draw_frame = !cfg->wallpaper_mode,
-                .sim_speed = 1.0f,
-                .has_bg_color = cfg->has_bg_color,
-                .bg_r = cfg->bg_r, .bg_g = cfg->bg_g, .bg_b = cfg->bg_b,
-                .has_water_color = cfg->has_water_color,
-                .water_r = cfg->water_r, .water_g = cfg->water_g, .water_b = cfg->water_b,
-                .sysenv = se
-            };
+            RenderOptions opt;
+            app_init_render_options(&opt, cfg, se, !cfg->wallpaper_mode);
+            opt.sim_speed = 1.0f;
             render_tank(fb, sim, bs, &lc->state, &opt);
             if (render_save_ppm(cfg->snapshot_path, fb, sim->width, sim->height, 3)) {
                 printf("Saved snapshot to %s (%dx%d)\n", cfg->snapshot_path, sim->width, sim->height);
@@ -137,7 +298,6 @@ int main(int argc, char **argv) {
     AppConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.sim_speed = 1.0f;
-    cfg.pixel_size = 0; /* Defaults to 4 windowed, 6 wallpaper */
     cfg.init_width = DEFAULT_TANK_W;
     cfg.init_height = DEFAULT_TANK_H;
     cfg.latitude_deg = 45.0f;
@@ -148,98 +308,9 @@ int main(int argc, char **argv) {
     cfg.autosave_seconds = 300.0;
     cfg.seed = (uint64_t)time(NULL);
 
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-w") == 0 || strcmp(argv[i], "--wallpaper") == 0) {
-            cfg.wallpaper_mode = true;
-        } else if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0) && i + 1 < argc) {
-            cfg.output_name = argv[++i];
-        } else if (strcmp(argv[i], "--fps") == 0 && i + 1 < argc) {
-            cfg.fps = atoi(argv[++i]);
-        } else if ((strcmp(argv[i], "--pixel-size") == 0 || strcmp(argv[i], "--scale") == 0) && i + 1 < argc) {
-            cfg.pixel_size = atoi(argv[++i]);
-        } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
-            cfg.init_width = atoi(argv[++i]);
-        } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
-            cfg.init_height = atoi(argv[++i]);
-        } else if (strcmp(argv[i], "--speed") == 0 && i + 1 < argc) {
-            cfg.sim_speed = (float)atof(argv[++i]);
-        } else if (strcmp(argv[i], "--light") == 0 && i + 1 < argc) {
-            cfg.has_light_override = true;
-            cfg.light_override = (float)atof(argv[++i]);
-        } else if (strcmp(argv[i], "--lat") == 0 && i + 1 < argc) {
-            cfg.latitude_deg = (float)atof(argv[++i]);
-        } else if (strcmp(argv[i], "--solar-blend") == 0 && i + 1 < argc) {
-            cfg.solar_blend = (float)atof(argv[++i]);
-        } else if (strcmp(argv[i], "--day") == 0 && i + 1 < argc) {
-            cfg.has_start_clock = true;
-            cfg.start_day = atoi(argv[++i]);
-        } else if (strcmp(argv[i], "--hour") == 0 && i + 1 < argc) {
-            cfg.has_start_clock = true;
-            cfg.start_hour = (float)atof(argv[++i]);
-        } else if (strcmp(argv[i], "--bg") == 0 && i + 1 < argc) {
-            const char *hex = argv[++i];
-            if (!parse_hex_color(hex, &cfg.bg_r, &cfg.bg_g, &cfg.bg_b)) {
-                fprintf(stderr, "deskarium: invalid --bg color '%s' (expected [#]RRGGBB)\n", hex);
-                return 1;
-            }
-            cfg.has_bg_color = true;
-        } else if (strcmp(argv[i], "--water") == 0 && i + 1 < argc) {
-            const char *hex = argv[++i];
-            if (!parse_hex_color(hex, &cfg.water_r, &cfg.water_g, &cfg.water_b)) {
-                fprintf(stderr, "deskarium: invalid --water color '%s' (expected [#]RRGGBB)\n", hex);
-                return 1;
-            }
-            cfg.has_water_color = true;
-        } else if (strcmp(argv[i], "--no-sys-sensors") == 0) {
-            cfg.no_sys_sensors = true;
-        } else if (strcmp(argv[i], "--sim-temp") == 0 && i + 1 < argc) {
-            cfg.has_sim_temp = true;
-            cfg.sim_temp_c = (float)atof(argv[++i]);
-        } else if (strcmp(argv[i], "--sim-load") == 0 && i + 1 < argc) {
-            cfg.has_sim_load = true;
-            cfg.sim_load = (float)atof(argv[++i]);
-        } else if (strcmp(argv[i], "--sim-battery") == 0) {
-            cfg.sim_battery = true;
-        } else if (strcmp(argv[i], "--hud") == 0) {
-            cfg.show_hud = true;
-        } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
-            cfg.seed = strtoull(argv[++i], NULL, 10);
-        } else if (strcmp(argv[i], "--persist") == 0) {
-            cfg.persist = true;
-            cfg.persist_flag_set = true;
-        } else if (strcmp(argv[i], "--no-save") == 0) {
-            cfg.persist = false;
-            cfg.persist_flag_set = true;
-        } else if (strcmp(argv[i], "--state") == 0 && i + 1 < argc) {
-            snprintf(cfg.state_path, sizeof(cfg.state_path), "%s", argv[++i]);
-            cfg.persist = true;
-            cfg.persist_flag_set = true;
-        } else if (strcmp(argv[i], "--reset") == 0) {
-            cfg.reset_state = true;
-        } else if (strcmp(argv[i], "--restock") == 0 && i + 1 < argc) {
-            cfg.restock_guild = argv[++i];
-        } else if (strcmp(argv[i], "--no-catchup") == 0) {
-            cfg.no_catchup = true;
-        } else if (strcmp(argv[i], "--max-catchup") == 0 && i + 1 < argc) {
-            cfg.max_catchup_hours = atof(argv[++i]);
-        } else if (strcmp(argv[i], "--autosave") == 0 && i + 1 < argc) {
-            cfg.autosave_seconds = atof(argv[++i]);
-            if (cfg.autosave_seconds < 10.0) cfg.autosave_seconds = 10.0;
-        } else if (strcmp(argv[i], "--headless-sim") == 0 && i + 1 < argc) {
-            cfg.headless_seconds = atof(argv[++i]);
-        } else if (strcmp(argv[i], "--snapshot") == 0 && i + 1 < argc) {
-            cfg.snapshot_path = argv[++i];
-        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            print_usage(argv[0]);
-            return 0;
-        } else {
-            fprintf(stderr, "Unknown option: %s\n", argv[i]);
-            print_usage(argv[0]);
-            return 1;
-        }
-    }
+    int prc = parse_args(argc, argv, &cfg);
+    if (prc != 0) return (prc > 0) ? 0 : 1;
 
-    /* Default persistence policy: ON for --wallpaper, OFF for windowed/headless */
     if (!cfg.persist_flag_set) {
         cfg.persist = cfg.wallpaper_mode;
     }
@@ -260,18 +331,9 @@ int main(int argc, char **argv) {
     bool headless_mode = (cfg.headless_seconds > 0.0 || cfg.snapshot_path != NULL);
     SysEnv se;
     sysenv_init(&se, !cfg.no_sys_sensors && !headless_mode);
-    if (cfg.has_sim_temp) {
-        se.override_heat = true;
-        se.override_heat_val = (cfg.sim_temp_c - 35.0f) / 50.0f;
-    }
-    if (cfg.has_sim_load) {
-        se.override_load = true;
-        se.override_load_val = cfg.sim_load;
-    }
-    if (cfg.sim_battery) {
-        se.override_ac = true;
-        se.override_ac_val = false;
-    }
+    if (cfg.has_sim_temp) sysenv_set_temp_override(&se, cfg.sim_temp_c);
+    if (cfg.has_sim_load) sysenv_set_load_override(&se, cfg.sim_load);
+    if (cfg.sim_battery)  sysenv_set_ac_override(&se, false);
     sysenv_update(&se, 0.0);
 
     LightController lc;
@@ -314,6 +376,7 @@ int main(int argc, char **argv) {
     } else if (cfg.init_width != DEFAULT_TANK_W || cfg.init_height != DEFAULT_TANK_H) {
         sim_resize(sim, cfg.init_width, cfg.init_height);
     }
+
     if (cfg.restock_guild) {
         int added = sim_restock(sim, cfg.restock_guild);
         if (added < 0) {
@@ -327,9 +390,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "deskarium: restocked %d organism(s) for guild '%s'\n",
                 added, cfg.restock_guild);
     }
+
     sim_set_sysenv(sim, se.smoothed_heat, se.smoothed_load, se.on_ac);
     light_update(&lc, &bs, 0.0, 0.0f, sim->weather_cloud);
-    /* Warm up 1 tick so stats & local light grid are populated */
     sim_step(sim, 0.05f, lc.state.ambient_light, lc.state.season_temp);
 
     int rc = 0;

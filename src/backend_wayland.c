@@ -61,7 +61,6 @@ struct WlState {
 
     const char *target_output_name;
     OutputSlot outputs[MAX_OUTPUTS];
-    int num_outputs;
 };
 
 static volatile sig_atomic_t g_stop = 0;
@@ -104,9 +103,7 @@ static void shmbuf_destroy(ShmBuf *b) {
 }
 
 static bool shmbuf_ensure(struct wl_shm *shm, ShmBuf *b, int w, int h) {
-    if (b->buffer && b->width == w && b->height == h) {
-        return true;
-    }
+    if (b->buffer && b->width == w && b->height == h) return true;
     shmbuf_destroy(b);
 
     int stride = w * 4;
@@ -210,9 +207,7 @@ static void blit_cover_nearest(OutputSlot *slot, uint32_t *dst, int dw, int dh,
 static void frame_done(void *data, struct wl_callback *cb, uint32_t time_ms) {
     (void)time_ms;
     OutputSlot *slot = (OutputSlot *)data;
-    if (slot->frame_cb == cb) {
-        slot->frame_cb = NULL;
-    }
+    if (slot->frame_cb == cb) slot->frame_cb = NULL;
     wl_callback_destroy(cb);
     slot->frame_pending = false;
 }
@@ -284,7 +279,6 @@ static void attach_layer_surface(OutputSlot *slot) {
     slot->surface = wl_compositor_create_surface(st->compositor);
     if (!slot->surface) return;
 
-    /* Empty input region so clicks pass straight through on background layer */
     struct wl_region *empty = wl_compositor_create_region(st->compositor);
     if (empty) {
         wl_surface_set_input_region(slot->surface, empty);
@@ -292,11 +286,8 @@ static void attach_layer_surface(OutputSlot *slot) {
     }
 
     slot->layer_surface = zwlr_layer_shell_v1_get_layer_surface(
-        st->layer_shell,
-        slot->surface,
-        slot->wl_output,
-        ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND,
-        "deskarium");
+        st->layer_shell, slot->surface, slot->wl_output,
+        ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, "deskarium");
     if (!slot->layer_surface) {
         wl_surface_destroy(slot->surface);
         slot->surface = NULL;
@@ -318,7 +309,7 @@ static void attach_layer_surface(OutputSlot *slot) {
     wl_surface_commit(slot->surface);
 }
 
-/* --- wl_output listener (captures output name like eDP-1 / DP-1) --- */
+/* --- wl_output listener --- */
 static void output_geometry(void *data, struct wl_output *o, int32_t x, int32_t y,
                             int32_t pw, int32_t ph, int32_t sub, const char *make,
                             const char *model, int32_t transform) {
@@ -342,20 +333,19 @@ static void output_description(void *data, struct wl_output *o, const char *desc
 }
 static void output_done(void *data, struct wl_output *o) {
     (void)o;
-    OutputSlot *slot = (OutputSlot *)data;
-    attach_layer_surface(slot);
+    attach_layer_surface((OutputSlot *)data);
 }
 
 static const struct wl_output_listener output_listener = {
-    .geometry = output_geometry,
-    .mode = output_mode,
-    .done = output_done,
-    .scale = output_scale,
-    .name = output_name_cb,
+    .geometry    = output_geometry,
+    .mode        = output_mode,
+    .done        = output_done,
+    .scale       = output_scale,
+    .name        = output_name_cb,
     .description = output_description,
 };
 
-/* --- wl_registry listener --- */
+/* --- wl_registry listener (reuses freed output slots across hot-plug cycles) --- */
 static void registry_global(void *data, struct wl_registry *reg, uint32_t name,
                             const char *interface, uint32_t version) {
     WlState *st = (WlState *)data;
@@ -368,15 +358,18 @@ static void registry_global(void *data, struct wl_registry *reg, uint32_t name,
         uint32_t v = version < 4 ? version : 4;
         st->layer_shell = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, v);
     } else if (strcmp(interface, wl_output_interface.name) == 0) {
-        if (st->num_outputs < MAX_OUTPUTS) {
-            OutputSlot *slot = &st->outputs[st->num_outputs++];
-            memset(slot, 0, sizeof(*slot));
-            slot->state = st;
-            slot->registry_name = name;
-            slot->active = true;
-            uint32_t v = version < 4 ? version : 4;
-            slot->wl_output = wl_registry_bind(reg, name, &wl_output_interface, v);
-            wl_output_add_listener(slot->wl_output, &output_listener, slot);
+        for (int i = 0; i < MAX_OUTPUTS; i++) {
+            if (!st->outputs[i].active) {
+                OutputSlot *slot = &st->outputs[i];
+                memset(slot, 0, sizeof(*slot));
+                slot->state = st;
+                slot->registry_name = name;
+                slot->active = true;
+                uint32_t v = version < 4 ? version : 4;
+                slot->wl_output = wl_registry_bind(reg, name, &wl_output_interface, v);
+                wl_output_add_listener(slot->wl_output, &output_listener, slot);
+                break;
+            }
         }
     }
 }
@@ -384,7 +377,7 @@ static void registry_global(void *data, struct wl_registry *reg, uint32_t name,
 static void registry_global_remove(void *data, struct wl_registry *reg, uint32_t name) {
     (void)reg;
     WlState *st = (WlState *)data;
-    for (int i = 0; i < st->num_outputs; i++) {
+    for (int i = 0; i < MAX_OUTPUTS; i++) {
         if (st->outputs[i].active && st->outputs[i].registry_name == name) {
             destroy_output_surface(&st->outputs[i]);
             if (st->outputs[i].wl_output) {
@@ -397,9 +390,35 @@ static void registry_global_remove(void *data, struct wl_registry *reg, uint32_t
 }
 
 static const struct wl_registry_listener registry_listener = {
-    .global = registry_global,
+    .global        = registry_global,
     .global_remove = registry_global_remove,
 };
+
+static bool has_ready_output(const WlState *st) {
+    for (int i = 0; i < MAX_OUTPUTS; i++) {
+        const OutputSlot *slot = &st->outputs[i];
+        if (slot->active && slot->configured && !slot->closed && !slot->frame_pending) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void cleanup_wl_state(WlState *st) {
+    for (int i = 0; i < MAX_OUTPUTS; i++) {
+        destroy_output_surface(&st->outputs[i]);
+        if (st->outputs[i].wl_output) {
+            wl_output_destroy(st->outputs[i].wl_output);
+            st->outputs[i].wl_output = NULL;
+        }
+        st->outputs[i].active = false;
+    }
+    if (st->layer_shell) zwlr_layer_shell_v1_destroy(st->layer_shell);
+    if (st->shm)         wl_shm_destroy(st->shm);
+    if (st->compositor)  wl_compositor_destroy(st->compositor);
+    if (st->registry)    wl_registry_destroy(st->registry);
+    if (st->display)     wl_display_disconnect(st->display);
+}
 
 int run_wayland_backend(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightController *lc, const AppConfig *cfg) {
     WlState st;
@@ -420,12 +439,11 @@ int run_wayland_backend(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightControl
     if (!st.compositor || !st.shm || !st.layer_shell) {
         fprintf(stderr, "deskarium: compositor is missing required Wayland globals "
                         "(wl_compositor, wl_shm, or zwlr_layer_shell_v1)\n");
-        wl_display_disconnect(st.display);
+        cleanup_wl_state(&st);
         return 1;
     }
 
-    /* Attach any outputs whose done event fired before layer_shell bound */
-    for (int i = 0; i < st.num_outputs; i++) {
+    for (int i = 0; i < MAX_OUTPUTS; i++) {
         if (st.outputs[i].active && !st.outputs[i].surface) {
             attach_layer_surface(&st.outputs[i]);
         }
@@ -433,12 +451,11 @@ int run_wayland_backend(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightControl
     wl_display_roundtrip(st.display);
 
     int pixel_size = (cfg->pixel_size > 0) ? cfg->pixel_size : 6;
-    int fb_w = sim->width;
-    int fb_h = sim->height;
+    int fb_w = sim->width, fb_h = sim->height;
     uint32_t *fb = calloc((size_t)(fb_w * fb_h), sizeof(uint32_t));
     if (!fb) {
         fprintf(stderr, "deskarium: out of memory\n");
-        wl_display_disconnect(st.display);
+        cleanup_wl_state(&st);
         return 1;
     }
 
@@ -449,23 +466,13 @@ int run_wayland_backend(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightControl
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
 
-    RenderOptions opt = {
-        .show_hud = cfg->show_hud,
-        .paused = false,
-        .boost_biofilm = false,
-        .draw_frame = false,
-        .sim_speed = cfg->sim_speed > 0.0f ? cfg->sim_speed : 1.0f,
-        .has_bg_color = cfg->has_bg_color,
-        .bg_r = cfg->bg_r, .bg_g = cfg->bg_g, .bg_b = cfg->bg_b,
-        .has_water_color = cfg->has_water_color,
-        .water_r = cfg->water_r, .water_g = cfg->water_g, .water_b = cfg->water_b,
-        .sysenv = se
-    };
+    RenderOptions opt;
+    app_init_render_options(&opt, cfg, se, false);
 
     bool fixed_fps = (cfg->fps > 0);
-    int ac_fps = fixed_fps ? cfg->fps : 15;
+    int ac_fps  = fixed_fps ? cfg->fps : 15;
     int bat_fps = fixed_fps ? cfg->fps : 8;
-    const double occluded_sim_period = 0.5; /* 2 Hz sim-only heartbeat while occluded */
+    const double occluded_sim_period = 0.5;
     double last_time = now_monotonic();
     double next_frame = last_time;
     double next_sim = last_time;
@@ -475,7 +482,6 @@ int run_wayland_backend(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightControl
     int wl_fd = wl_display_get_fd(st.display);
 
     while (!g_stop) {
-        /* Drain pending Wayland events */
         while (wl_display_prepare_read(st.display) != 0) {
             if (wl_display_dispatch_pending(st.display) < 0) {
                 g_stop = 1;
@@ -489,17 +495,8 @@ int run_wayland_backend(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightControl
             break;
         }
 
-        bool any_ready = false;
-        for (int i = 0; i < st.num_outputs; i++) {
-            OutputSlot *slot = &st.outputs[i];
-            if (slot->active && slot->configured && !slot->closed && !slot->frame_pending) {
-                any_ready = true;
-                break;
-            }
-        }
-
         double now = now_monotonic();
-        double wake_at = any_ready ? next_frame : next_sim;
+        double wake_at = has_ready_output(&st) ? next_frame : next_sim;
         int timeout_ms = (int)ceil((wake_at - now) * 1000.0);
         if (timeout_ms < 0) timeout_ms = 0;
         if (timeout_ms > 500) timeout_ms = 500;
@@ -513,22 +510,10 @@ int run_wayland_backend(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightControl
             wl_display_cancel_read(st.display);
         }
 
-        /* Re-check readiness in case frame.done arrived during poll() */
-        any_ready = false;
-        for (int i = 0; i < st.num_outputs; i++) {
-            OutputSlot *slot = &st.outputs[i];
-            if (slot->active && slot->configured && !slot->closed && !slot->frame_pending) {
-                any_ready = true;
-                break;
-            }
-        }
-
         now = now_monotonic();
-        bool do_render = any_ready && (now >= next_frame);
+        bool do_render = has_ready_output(&st) && (now >= next_frame);
         bool do_sim = do_render || (now >= next_sim);
-        if (!do_sim) {
-            continue;
-        }
+        if (!do_sim) continue;
 
         double dt_real = now - last_time;
         last_time = now;
@@ -536,61 +521,37 @@ int run_wayland_backend(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightControl
         if (dt_real < 0.001) dt_real = 0.001;
         next_sim = now + occluded_sim_period;
 
-        brightness_update(bs, dt_real);
-        sysenv_update(se, dt_real);
-        light_set_ac_power(lc, se->on_ac);
-        sim_set_sysenv(sim, se->smoothed_heat, se->smoothed_load, se->on_ac);
-
-        if (do_render) {
-            int cur_fps = se->on_ac ? ac_fps : bat_fps;
-            next_frame = now + 1.0 / (double)cur_fps;
-        }
-
-        /* Detect system suspend/resume while running in background */
-        int64_t now_wall = (int64_t)time(NULL);
-        if (!cfg->no_catchup && lc->use_wall_clock && (now_wall - last_wall) >= 30) {
-            double caught = state_catchup(sim, lc->latitude_deg, lc->solar_blend,
-                                          last_wall, now_wall, cfg->max_catchup_hours * 3600.0);
-            if (caught > 0.0) {
-                fprintf(stderr, "deskarium: caught up %.1f min after suspend\n", caught / 60.0);
-            }
-        }
-        last_wall = now_wall;
+        app_check_suspend_catchup(sim, lc, cfg, &last_wall, false);
 
         /* Match tank dimensions to primary configured output at fixed pixel_size */
-        for (int i = 0; i < st.num_outputs; i++) {
+        for (int i = 0; i < MAX_OUTPUTS; i++) {
             OutputSlot *slot = &st.outputs[i];
             if (slot->active && slot->configured && !slot->closed && slot->width > 0 && slot->height > 0) {
                 int target_w = sim->width, target_h = sim->height;
                 sim_compute_dims((int)slot->width, (int)slot->height, pixel_size, &target_w, &target_h);
                 if (target_w != sim->width || target_h != sim->height) {
-                    if (sim_resize(sim, target_w, target_h)) {
-                        uint32_t *new_fb = calloc((size_t)(sim->width * sim->height), sizeof(uint32_t));
-                        if (new_fb) {
-                            free(fb);
-                            fb = new_fb;
-                            fb_w = sim->width;
-                            fb_h = sim->height;
-                        }
-                    }
+                    sim_resize(sim, target_w, target_h);
                 }
                 break;
             }
         }
-
-        double dt_sim = dt_real * (double)opt.sim_speed;
-        light_update(lc, bs, dt_sim, opt.sim_speed, sim->weather_cloud);
-        sim_step(sim, (float)dt_sim, lc->state.ambient_light, lc->state.season_temp);
-
-        if (cfg->persist && cfg->state_path[0] != '\0') {
-            autosave_accum += dt_real;
-            if (autosave_accum >= cfg->autosave_seconds) {
-                autosave_accum = 0.0;
-                state_save(cfg->state_path, sim, now_wall);
+        if (fb_w != sim->width || fb_h != sim->height) {
+            uint32_t *new_fb = calloc((size_t)(sim->width * sim->height), sizeof(uint32_t));
+            if (new_fb) {
+                free(fb);
+                fb = new_fb;
+                fb_w = sim->width;
+                fb_h = sim->height;
             }
         }
 
-        if (!do_render) {
+        app_step_sensors_and_sim(sim, bs, se, lc, dt_real, opt.sim_speed, false);
+        app_check_autosave(sim, cfg, dt_real, &autosave_accum, last_wall);
+
+        if (do_render) {
+            int cur_fps = se->on_ac ? ac_fps : bat_fps;
+            next_frame = now + 1.0 / (double)cur_fps;
+        } else {
             continue;
         }
 
@@ -598,7 +559,7 @@ int run_wayland_backend(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightControl
             render_tank(fb, sim, bs, &lc->state, &opt);
         }
 
-        for (int i = 0; i < st.num_outputs; i++) {
+        for (int i = 0; i < MAX_OUTPUTS; i++) {
             OutputSlot *slot = &st.outputs[i];
             if (!slot->active || !slot->configured || slot->closed || slot->frame_pending) continue;
 
@@ -607,9 +568,7 @@ int run_wayland_backend(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightControl
             else if (!slot->bufs[1].busy) buf = &slot->bufs[1];
             if (!buf) continue;
 
-            if (!shmbuf_ensure(st.shm, buf, (int)slot->width, (int)slot->height)) {
-                continue;
-            }
+            if (!shmbuf_ensure(st.shm, buf, (int)slot->width, (int)slot->height)) continue;
 
             blit_cover_nearest(slot, buf->data, buf->width, buf->height, fb, fb_w, fb_h);
             buf->busy = true;
@@ -629,16 +588,6 @@ int run_wayland_backend(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightControl
     }
 
     free(fb);
-    for (int i = 0; i < st.num_outputs; i++) {
-        destroy_output_surface(&st.outputs[i]);
-        if (st.outputs[i].wl_output) {
-            wl_output_destroy(st.outputs[i].wl_output);
-        }
-    }
-    if (st.layer_shell) zwlr_layer_shell_v1_destroy(st.layer_shell);
-    if (st.shm) wl_shm_destroy(st.shm);
-    if (st.compositor) wl_compositor_destroy(st.compositor);
-    if (st.registry) wl_registry_destroy(st.registry);
-    wl_display_disconnect(st.display);
+    cleanup_wl_state(&st);
     return 0;
 }
