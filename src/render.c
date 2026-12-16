@@ -8,6 +8,10 @@
 #define M_PI 3.14159265358979323846
 #endif
 
+static inline int clampi(int v, int lo, int hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
 static inline uint32_t rgb(int r, int g, int b) {
     if (r < 0) r = 0; else if (r > 255) r = 255;
     if (g < 0) g = 0; else if (g > 255) g = 255;
@@ -216,6 +220,18 @@ static void render_water_and_air(uint32_t *fb, const Sim *s, const LightState *l
         bot_b = 26.0f + 38.0f * L - 3.0f * warm + 6.0f * night;
     }
 
+    /* Subtle warm tea/amber blackwater tannin shift leached from submerged driftwood */
+    float tan = clampf(s->tannin_level, 0.0f, 0.30f);
+    if (tan > 0.005f) {
+        float t_day = 0.40f + 0.60f * L;
+        top_r += 30.0f * tan * t_day;
+        top_g +=  8.0f * tan * t_day;
+        top_b -= 24.0f * tan * t_day;
+        bot_r += 14.0f * tan * t_day;
+        bot_g +=  2.0f * tan * t_day;
+        bot_b -= 16.0f * tan * t_day;
+    }
+
     float dr_tb = bot_r - top_r;
     float dg_tb = bot_g - top_g;
     float db_tb = bot_b - top_b;
@@ -293,27 +309,27 @@ static void render_water_and_air(uint32_t *fb, const Sim *s, const LightState *l
     }
 }
 
-/* --- 2. Rooted aquatic plants (2-pass: canopy Val/Rotala, then understory Crypt/Moss) --- */
-static void render_plants(uint32_t *fb, const Sim *s) {
+/* --- 2. Rooted aquatic plants & epiphytic moss (split canopy vs foreground understory) --- */
+static void render_plants_layer(uint32_t *fb, const Sim *s, bool draw_understory) {
     int W = s->width, H = s->height, wl = s->waterline_y;
     float L = clampf(s->ambient_light, 0.20f, 1.0f);
     float t = (float)s->sim_time;
     float sway_mul = 1.0f + 0.35f * s->env_heat + 0.25f * s->env_agitation;
 
-    for (int pass = 0; pass < 2; pass++) {
-        for (int i = 0; i < MAX_PLANTS; i++) {
-            const Plant *p = &s->plants[i];
-            if (!p->active) continue;
-            bool understory = (p->kind == PLANT_CRYPT || p->kind == PLANT_MOSS);
-            if ((pass == 0 && understory) || (pass == 1 && !understory)) continue;
+    for (int i = 0; i < MAX_PLANTS; i++) {
+        const Plant *p = &s->plants[i];
+        if (!p->active) continue;
+        bool understory = (p->kind == PLANT_CRYPT || p->kind == PLANT_MOSS);
+        if (understory != draw_understory) continue;
 
-            float base_y = sim_substrate_y_at(s, p->x);
-            int segs = (int)p->height;
-            if (p->kind == PLANT_MOSS) {
-                if (p->height < 2.8f) continue;
-            } else if (segs < 4) {
-                continue;
-            }
+        float base_y = (p->kind == PLANT_MOSS) ? sim_surface_y_at(s, p->x, NULL)
+                                               : sim_substrate_y_at(s, p->x);
+        int segs = (int)p->height;
+        if (p->kind == PLANT_MOSS) {
+            if (p->height < 2.8f) continue;
+        } else if (segs < 4) {
+            continue;
+        }
 
             /* Vibrant green when healthy -> olive-gold -> warm russet-tan during senescence */
             float h = clampf(p->health, 0.10f, 1.0f);
@@ -518,7 +534,9 @@ static void render_plants(uint32_t *fb, const Sim *s) {
                     int ch = (int)roundf(ry * dome * tuft);
                     if (ch < 1) continue;
 
-                    int floor_y = (int)floorf(sim_substrate_y_at(s, (float)px));
+                    float local_surf = sim_surface_y_at(s, (float)px, NULL);
+                    if (fabsf(local_surf - base_y) > 9.0f) continue;
+                    int floor_y = (int)floorf(local_surf);
                     float tip_sway = sinf(t * 0.65f + p->phase + (float)dx * 0.25f) * (0.7f * sway_mul);
 
                     for (int dy = 0; dy <= ch; dy++) {
@@ -542,6 +560,116 @@ static void render_plants(uint32_t *fb, const Sim *s) {
                         put_px(fb, W, H, draw_x, draw_y, col);
                     }
                 }
+            }
+        }
+}
+
+/* --- 2b. Hardscape: gnarled sunken driftwood & faceted river boulders --- */
+static void render_hardscape(uint32_t *fb, const Sim *s) {
+    int W = s->width, H = s->height, wl = s->waterline_y;
+    float L = clampf(s->ambient_light, 0.18f, 1.0f);
+    float light_mul = 0.44f + 0.56f * L;
+
+    /* 1. Gnarled driftwood branches (drawn before framing stones so boulders anchor the base) */
+    for (int i = 0; i < s->num_wood && i < MAX_WOOD_SEGS; i++) {
+        const WoodSeg *w = &s->wood[i];
+        if (!w->active) continue;
+
+        float pad = fmaxf(w->r0, w->r1) + 2.0f;
+        int x0 = clampi((int)floorf(fminf(w->x0, fminf(w->cx, w->x1)) - pad), 1, W - 2);
+        int x1 = clampi((int)ceilf(fmaxf(w->x0, fmaxf(w->cx, w->x1)) + pad), 1, W - 2);
+        int y0 = clampi((int)floorf(fminf(w->y0, fminf(w->cy, w->y1)) - pad), wl + 2, H - 2);
+        int y1 = clampi((int)ceilf(fmaxf(w->y0, fmaxf(w->cy, w->y1)) + pad), wl + 2, H - 2);
+
+        /* Wet sunken bogwood palettes (0=espresso-mahogany, 1=aged walnut, 2=deep peat) */
+        int br = (w->shade == 0) ? 74 : ((w->shade == 1) ? 84 : 64);
+        int bg = (w->shade == 0) ? 50 : ((w->shade == 1) ? 60 : 45);
+        int bb = (w->shade == 0) ? 33 : ((w->shade == 1) ? 40 : 31);
+
+        for (int y = y0; y <= y1; y++) {
+            for (int x = x0; x <= x1; x++) {
+                float t, rad;
+                float d = sim_wood_seg_dist(w, (float)x, (float)y, &t, &rad);
+                if (d > rad) continue;
+
+                float omt = 1.0f - t;
+                float sy_spine = omt * omt * w->y0 + 2.0f * omt * t * w->cy + t * t * w->y1;
+                float ny = clampf(((float)y - sy_spine) / fmaxf(1.0f, rad), -1.0f, 1.0f);
+
+                /* Cylindrical top lighting + directional bark grain furrows */
+                float lit = 1.04f - 0.44f * ny;
+                float grain = 0.08f * sinf(t * 28.0f + ny * 3.8f + (float)i * 2.1f);
+                uint32_t h = hash2d(x * 3 + i * 17, y * 5 + i * 11);
+                float speck = ((float)(h & 7U) - 3.5f) * 0.025f;
+                float mul = clampf(lit + grain + speck, 0.42f, 1.38f) * light_mul;
+
+                /* Subtle upper bark rim highlight */
+                if (ny < -0.55f && d > rad * 0.45f) mul *= 1.12f;
+
+                int r = (int)((float)br * mul);
+                int g = (int)((float)bg * mul);
+                int b = (int)((float)bb * mul);
+
+                /* Living mossy aufwuchs patina specks on upper sunlit bark */
+                if (w->biofilm > 0.14f && ny < 0.08f && ((h >> 4) & 31U) < (uint32_t)(w->biofilm * 16.0f)) {
+                    r = (r + (int)(52.0f * light_mul)) / 2;
+                    g = (g + (int)(98.0f * light_mul)) / 2;
+                    b = (b + (int)(40.0f * light_mul)) / 2;
+                }
+
+                put_px(fb, W, H, x, y, rgb(r, g, b));
+            }
+        }
+    }
+
+    /* 2. Faceted river boulders (embedded into substrate with mineral grain & mossy upper patina) */
+    for (int i = 0; i < s->num_rocks && i < MAX_ROCKS; i++) {
+        const Rock *rk = &s->rocks[i];
+        if (!rk->active) continue;
+
+        int x0 = clampi((int)floorf(rk->x - rk->rx), 1, W - 2);
+        int x1 = clampi((int)ceilf(rk->x + rk->rx), 1, W - 2);
+        int y_bot = clampi((int)ceilf(rk->base_y + rk->ry * 0.28f), wl + 4, H - 2);
+
+        /* Natural stone palettes (0=cool blue-slate, 1=warm river granite, 2=dark basalt) */
+        int sr = (rk->shade == 0) ? 74 : ((rk->shade == 1) ? 94 : 62);
+        int sg = (rk->shade == 0) ? 80 : ((rk->shade == 1) ? 90 : 66);
+        int sb = (rk->shade == 0) ? 86 : ((rk->shade == 1) ? 82 : 70);
+
+        for (int x = x0; x <= x1; x++) {
+            float top_f = sim_rock_top_y(rk, (float)x);
+            if (top_f >= 1e5f) continue;
+            int y_top = clampi((int)floorf(top_f), wl + 2, H - 2);
+            float t_l = sim_rock_top_y(rk, (float)(x - 1));
+            float t_r = sim_rock_top_y(rk, (float)(x + 1));
+            float slope = (t_l < 1e5f && t_r < 1e5f) ? clampf((t_r - t_l) * 0.5f, -1.5f, 1.5f) : 0.0f;
+            float inv_h = 1.0f / fmaxf(2.0f, rk->base_y - top_f);
+            float sub_y = sim_substrate_y_at(s, (float)x);
+
+            for (int y = y_top; y <= y_bot; y++) {
+                float v = clampf(((float)y - top_f) * inv_h, 0.0f, 1.25f);
+                /* Angular mineral facets + subtle diagonal strata (crisp light-vs-shadow planes) */
+                float band = 0.09f * sinf((float)x * 0.24f + (float)y * 0.40f + (float)rk->seed * 0.5f);
+                float facet_lit = (v < 0.14f) ? 1.34f : (1.14f - 0.42f * v - 0.22f * slope);
+                /* Darken subtly right at the sand contact rim (ambient occlusion) */
+                if (fabsf((float)y - sub_y) < 2.2f) facet_lit *= 0.76f;
+
+                uint32_t h = hash2d(x * 7 + rk->seed, y * 13 + i * 29);
+                float grain = ((float)(h & 15U) - 7.5f) * 0.018f;
+                float mul = clampf(facet_lit + band + grain, 0.45f, 1.42f) * light_mul;
+
+                int r = (int)((float)sr * mul);
+                int g = (int)((float)sg * mul);
+                int b = (int)((float)sb * mul);
+
+                /* Subtle mossy patina specks on sunlit upper stone faces */
+                if (rk->biofilm > 0.14f && v < 0.38f && ((h >> 5) & 31U) < (uint32_t)(rk->biofilm * 14.0f)) {
+                    r = (r + (int)(46.0f * light_mul)) / 2;
+                    g = (g + (int)(92.0f * light_mul)) / 2;
+                    b = (b + (int)(42.0f * light_mul)) / 2;
+                }
+
+                put_px(fb, W, H, x, y, rgb(r, g, b));
             }
         }
     }
@@ -632,17 +760,19 @@ static void render_substrate_and_worms(uint32_t *fb, const Sim *s) {
             for (int k = 0; k < depth; k++) {
                 if (cy >= H - 1) break;
                 float fade = 0.52f * (1.0f - 0.45f * ((float)k / fmaxf(1.0f, (float)depth)));
-                blend_px(fb, W, H, cx, cy,
-                         (int)(182 * light_mul),
-                         (int)(168 * light_mul),
-                         (int)(128 * light_mul), fade);
+                if (!sim_point_in_rock(s, (float)cx, (float)cy)) {
+                    blend_px(fb, W, H, cx, cy,
+                             (int)(182 * light_mul),
+                             (int)(168 * light_mul),
+                             (int)(128 * light_mul), fade);
+                }
                 uint32_t rh = hash2d(i * 19 + b * 7, k);
                 if ((rh & 3U) == 0) {
                     cx += bias;
                 } else if ((rh & 7U) == 5) {
                     cx += ((rh & 8U) ? 1 : -1);
                 }
-                if ((rh & 7U) == 3 && k > 2) {
+                if ((rh & 7U) == 3 && k > 2 && !sim_point_in_rock(s, (float)(cx + (bias ? bias : 1)), (float)cy)) {
                     blend_px(fb, W, H, cx + (bias ? bias : 1), cy,
                              (int)(168 * light_mul), (int)(154 * light_mul), (int)(116 * light_mul),
                              fade * 0.65f);
@@ -723,6 +853,88 @@ static void render_substrate_and_worms(uint32_t *fb, const Sim *s) {
             if (wy < wl + 4 || wy >= H - 1) continue;
             float alpha = (wy > (int)sy) ? 0.72f : 0.92f;
             blend_px(fb, W, H, wx, wy, wr, wg, wb, alpha);
+        }
+    }
+
+    /* Half-buried fingernail clams (Sphaeriidae) with delicate twin filtering siphons */
+    for (int i = 0; i < MAX_CLAMS; i++) {
+        const Clam *cl = &s->clams[i];
+        if (!cl->active) continue;
+
+        int cx = (int)roundf(cl->x);
+        int cy = (int)roundf(cl->y);
+        int cr, cg, cb, hr, hg, hb, dr, dg, db;
+        if (cl->tint == 0) {
+            cr = 182; cg = 152; cb = 108;
+            hr = 218; hg = 194; hb = 148;
+            dr = 112; dg = 88;  db = 56;
+        } else if (cl->tint == 1) {
+            cr = 156; cg = 164; cb = 130;
+            hr = 198; hg = 206; hb = 174;
+            dr = 94;  dg = 102; db = 74;
+        } else {
+            cr = 148; cg = 150; cb = 142;
+            hr = 190; hg = 192; hb = 184;
+            dr = 88;  dg = 92;  db = 86;
+        }
+        cr = (int)(cr * light_mul); cg = (int)(cg * light_mul); cb = (int)(cb * light_mul);
+        hr = (int)(hr * light_mul); hg = (int)(hg * light_mul); hb = (int)(hb * light_mul);
+        dr = (int)(dr * light_mul); dg = (int)(dg * light_mul); db = (int)(db * light_mul);
+
+        /* Twin translucent pale siphons extending into lower water column when open & filtering */
+        if (cl->siphon > 0.25f) {
+            float pulse = 0.5f + 0.5f * sinf(t * 1.9f + cl->phase);
+            int sh = (cl->siphon > 0.65f && cl->size >= 0.78f) ? 3 : 2;
+            int sr = (int)(224 * light_mul);
+            int sg = (int)(214 * light_mul);
+            int sb = (int)(186 * light_mul);
+            int top_y = (cl->size >= 0.78f) ? (cy - 2) : (cy - 1);
+            int sx_in  = cx - 1;
+            int sx_out = (cl->size >= 0.78f) ? (cx + 1) : cx;
+            for (int k = 1; k <= sh; k++) {
+                float sa = (0.74f - 0.14f * (float)(k - 1)) * cl->siphon;
+                blend_px(fb, W, H, sx_in,  top_y - k, sr, sg, sb, sa);
+                if (sx_out != sx_in) {
+                    blend_px(fb, W, H, sx_out, top_y - k, sr - 10, sg - 8, sb - 6, sa * 0.90f);
+                }
+            }
+            /* Faint filtration current shimmer right above the exhalant siphon */
+            if (pulse > 0.70f && cl->siphon > 0.55f) {
+                blend_px(fb, W, H, sx_out, top_y - sh - 1,
+                         (int)(190 * light_mul), (int)(224 * light_mul), (int)(212 * light_mul), 0.36f);
+            }
+        }
+
+        /* Rounded bivalve shell nestled in the sand contour */
+        if (cl->size < 0.78f) {
+            blend_px(fb, W, H, cx,     cy - 1, hr, hg, hb, 0.94f);
+            blend_px(fb, W, H, cx - 1, cy,     cr, cg, cb, 0.94f);
+            blend_px(fb, W, H, cx,     cy,     cr, cg, cb, 0.96f);
+            blend_px(fb, W, H, cx + 1, cy,     dr, dg, db, 0.92f);
+            blend_px(fb, W, H, cx - 1, cy + 1, dr, dg, db, 0.72f);
+            blend_px(fb, W, H, cx,     cy + 1, dr, dg, db, 0.78f);
+            blend_px(fb, W, H, cx + 1, cy + 1, dr, dg, db, 0.68f);
+        } else {
+            /* Upper umbo crest + concentric growth-ridge gleam */
+            blend_px(fb, W, H, cx - 1, cy - 2, hr, hg, hb, 0.90f);
+            blend_px(fb, W, H, cx,     cy - 2, hr, hg, hb, 0.95f);
+            blend_px(fb, W, H, cx + 1, cy - 2, cr, cg, cb, 0.88f);
+            /* Mid shell body */
+            blend_px(fb, W, H, cx - 2, cy - 1, cr, cg, cb, 0.90f);
+            blend_px(fb, W, H, cx - 1, cy - 1, hr, hg, hb, 0.95f);
+            blend_px(fb, W, H, cx,     cy - 1, cr, cg, cb, 0.96f);
+            blend_px(fb, W, H, cx + 1, cy - 1, cr, cg, cb, 0.95f);
+            blend_px(fb, W, H, cx + 2, cy - 1, dr, dg, db, 0.90f);
+            /* Lower shell nestled into sand */
+            blend_px(fb, W, H, cx - 2, cy,     dr, dg, db, 0.85f);
+            blend_px(fb, W, H, cx - 1, cy,     cr, cg, cb, 0.92f);
+            blend_px(fb, W, H, cx,     cy,     cr, cg, cb, 0.92f);
+            blend_px(fb, W, H, cx + 1, cy,     dr, dg, db, 0.90f);
+            blend_px(fb, W, H, cx + 2, cy,     dr, dg, db, 0.82f);
+            /* Soft buried sand shadow */
+            blend_px(fb, W, H, cx - 1, cy + 1, dr, dg, db, 0.62f);
+            blend_px(fb, W, H, cx,     cy + 1, dr, dg, db, 0.66f);
+            blend_px(fb, W, H, cx + 1, cy + 1, dr, dg, db, 0.60f);
         }
     }
 }
@@ -834,51 +1046,53 @@ static void render_water_life(uint32_t *fb, const Sim *s) {
 
         int kick = sh->hiding ? 0 : (((int)sh->anim_phase) & 1);
         float am = sh->hiding ? 0.74f : 1.0f;
+        /* Flip vertically when clinging upside-down beneath hanging duckweed roots */
+        int inv = (!sh->swimming && !sh->hiding && sh->y < (float)s->waterline_y + 15.0f) ? -1 : 1;
         if (sh->size < 0.78f) {
             /* Compact juvenile dwarf shrimp */
-            blend_px(fb, W, H, x + f * 1, y - 1, br + 12, bg + 10, bb + 8, 0.90f * am);
-            blend_px(fb, W, H, x,         y - 1, br, bg, bb, 0.88f * am);
-            blend_px(fb, W, H, x - f * 1, y,     br - 12, bg - 12, bb - 12, 0.82f * am);
-            blend_px(fb, W, H, x - f * 2, y,     br - 18, bg - 18, bb - 18, 0.62f * am);
-            blend_px(fb, W, H, x + f * 1, y - 2, 18, 22, 24, 0.95f * am);
+            blend_px(fb, W, H, x + f * 1, y - inv * 1, br + 12, bg + 10, bb + 8, 0.90f * am);
+            blend_px(fb, W, H, x,         y - inv * 1, br, bg, bb, 0.88f * am);
+            blend_px(fb, W, H, x - f * 1, y,           br - 12, bg - 12, bb - 12, 0.82f * am);
+            blend_px(fb, W, H, x - f * 2, y,           br - 18, bg - 18, bb - 18, 0.62f * am);
+            blend_px(fb, W, H, x + f * 1, y - inv * 2, 18, 22, 24, 0.95f * am);
             if (!sh->hiding) {
-                blend_px(fb, W, H, x,         y + kick, br, bg, bb, 0.55f);
-                blend_px(fb, W, H, x + f * 2, y - 2, 220, 224, 212, 0.42f);
-                blend_px(fb, W, H, x + f * 3, y - 2 - kick, 220, 224, 212, 0.28f);
+                blend_px(fb, W, H, x,         y + inv * kick, br, bg, bb, 0.55f);
+                blend_px(fb, W, H, x + f * 2, y - inv * 2, 220, 224, 212, 0.42f);
+                blend_px(fb, W, H, x + f * 3, y - inv * (2 + kick), 220, 224, 212, 0.28f);
             }
         } else {
             /* Full adult dwarf shrimp */
-            blend_px(fb, W, H, x + f * 2, y - 1, br, bg, bb, 0.92f * am);
-            blend_px(fb, W, H, x + f * 1, y - 1, br + 15, bg + 12, bb + 10, 0.95f * am);
-            blend_px(fb, W, H, x,         y - 1, br, bg, bb, 0.92f * am);
-            blend_px(fb, W, H, x - f * 1, y - 1, br - 10, bg - 10, bb - 10, 0.88f * am);
-            blend_px(fb, W, H, x - f * 2, y,     br - 15, bg - 15, bb - 15, 0.85f * am);
-            blend_px(fb, W, H, x - f * 3, y + 1, br - 20, bg - 20, bb - 20, 0.72f * am);
-            blend_px(fb, W, H, x - f * 3, y,     br - 20, bg - 20, bb - 20, 0.55f * am);
+            blend_px(fb, W, H, x + f * 2, y - inv * 1, br, bg, bb, 0.92f * am);
+            blend_px(fb, W, H, x + f * 1, y - inv * 1, br + 15, bg + 12, bb + 10, 0.95f * am);
+            blend_px(fb, W, H, x,         y - inv * 1, br, bg, bb, 0.92f * am);
+            blend_px(fb, W, H, x - f * 1, y - inv * 1, br - 10, bg - 10, bb - 10, 0.88f * am);
+            blend_px(fb, W, H, x - f * 2, y,           br - 15, bg - 15, bb - 15, 0.85f * am);
+            blend_px(fb, W, H, x - f * 3, y + inv * 1, br - 20, bg - 20, bb - 20, 0.72f * am);
+            blend_px(fb, W, H, x - f * 3, y,           br - 20, bg - 20, bb - 20, 0.55f * am);
 
-            blend_px(fb, W, H, x + f * 2, y - 2, 18, 22, 24, 0.95f * am);
+            blend_px(fb, W, H, x + f * 2, y - inv * 2, 18, 22, 24, 0.95f * am);
 
             if (sh->berried_timer > 0.0f) {
                 /* Visible clutch of golden-amber eggs tucked under abdomen */
                 int er = (int)(238 * light_mul);
                 int eg = (int)(188 * light_mul);
                 int eb = (int)(66 * light_mul);
-                blend_px(fb, W, H, x,         y,     er, eg, eb, 0.92f * am);
-                blend_px(fb, W, H, x - f * 1, y,     er - 14, eg - 18, eb - 8, 0.90f * am);
-                blend_px(fb, W, H, x - f * 1, y + 1, er - 22, eg - 24, eb - 10, 0.72f * am);
+                blend_px(fb, W, H, x,         y,           er, eg, eb, 0.92f * am);
+                blend_px(fb, W, H, x - f * 1, y,           er - 14, eg - 18, eb - 8, 0.90f * am);
+                blend_px(fb, W, H, x - f * 1, y + inv * 1, er - 22, eg - 24, eb - 10, 0.72f * am);
             }
 
             if (!sh->hiding) {
-                blend_px(fb, W, H, x + f * 1, y + kick, br, bg, bb, 0.65f);
-                blend_px(fb, W, H, x,         y + (1 - kick), br, bg, bb, 0.65f);
-                blend_px(fb, W, H, x - f * 1, y + kick, br, bg, bb, 0.55f);
+                blend_px(fb, W, H, x + f * 1, y + inv * kick, br, bg, bb, 0.65f);
+                blend_px(fb, W, H, x,         y + inv * (1 - kick), br, bg, bb, 0.65f);
+                blend_px(fb, W, H, x - f * 1, y + inv * kick, br, bg, bb, 0.55f);
 
-                int ant_y = y - 2 - (kick ? 0 : 1);
-                blend_px(fb, W, H, x + f * 3, y - 2, 220, 224, 212, 0.50f);
+                int ant_y = y - inv * (2 + (kick ? 0 : 1));
+                blend_px(fb, W, H, x + f * 3, y - inv * 2, 220, 224, 212, 0.50f);
                 blend_px(fb, W, H, x + f * 4, ant_y, 220, 224, 212, 0.35f);
                 blend_px(fb, W, H, x + f * 5, ant_y, 220, 224, 212, 0.22f);
             } else {
-                blend_px(fb, W, H, x + f * 3, y - 2, 210, 214, 202, 0.25f);
+                blend_px(fb, W, H, x + f * 3, y - inv * 2, 210, 214, 202, 0.25f);
             }
         }
     }
@@ -1249,9 +1463,9 @@ static void render_hud(uint32_t *fb, const Sim *s, const BrightnessSensor *bs,
              (int)roundf(s->stats.avg_water_algae * 100.0f));
 
     snprintf(line2, sizeof(line2),
-             "PLT:%2d DW:%2d WRM:%2d SNL:%2d EGG:%2d SHR:%2d MIC:%3d HYD:%2d PRP:%3d",
+             "PLT:%2d DW:%2d WRM:%2d SNL:%2d EGG:%2d SHR:%2d CLM:%2d MIC:%3d HYD:%2d PRP:%3d",
              s->stats.plants, s->stats.duckweed, s->stats.worms,
-             s->stats.snails, s->stats.eggs, s->stats.shrimp,
+             s->stats.snails, s->stats.eggs, s->stats.shrimp, s->stats.clams,
              s->stats.microfauna, s->stats.hydra, s->stats.propagules);
 
     char sys_tag[40] = "";
@@ -1300,8 +1514,10 @@ void render_tank(uint32_t *fb, const Sim *s, const BrightnessSensor *bs,
                  const LightState *ls, const RenderOptions *opt) {
     if (!fb || !s || !s->grid) return;
     render_water_and_air(fb, s, ls, opt);
-    render_plants(fb, s);
-    render_substrate_and_worms(fb, s);
+    render_plants_layer(fb, s, false); /* Background canopy (Val/Rotala) behind hardscape */
+    render_hardscape(fb, s);           /* Gnarled driftwood & river boulders */
+    render_substrate_and_worms(fb, s); /* Sand overlaps embedded stone/root bases */
+    render_plants_layer(fb, s, true);  /* Foreground Crypts & epiphytic Java moss on rocks/wood */
     render_water_life(fb, s);
     render_surface_and_duckweed(fb, s, ls);
     render_glass_pane(fb, s, opt && opt->boost_biofilm, !opt || opt->draw_frame);

@@ -23,12 +23,15 @@
 #define MAX_SNAILS     128
 #define MAX_EGGS       64
 #define MAX_SHRIMP     96
+#define MAX_CLAMS      48
 #define MAX_MICROFAUNA 320
 #define MAX_HYDRA      64
 #define MAX_BUBBLES    160
 #define MAX_MOTES      96
 #define MAX_PEBBLES    96
 #define MAX_PROPAGULES 240
+#define MAX_ROCKS      8
+#define MAX_WOOD_SEGS  24
 
 typedef enum {
     PLANT_VAL   = 0, /* Mid-light ribbon-like Vallisneria grass (canopy) */
@@ -122,6 +125,22 @@ typedef struct {
     uint8_t tint;      /* 0=wild translucent, 1=amber, 2=cherry blush */
 } Shrimp;
 
+typedef struct {
+    bool active;
+    float x;
+    float y;           /* Half-buried in sand (~substrate_y + 1..3 px) */
+    float energy;      /* [0, 1] */
+    float size;        /* [0.55, 1.15] juvenile -> adult fingernail clam */
+    float age;
+    float max_age;     /* Long-lived K-strategist (16,000-32,000 s) */
+    float siphon;      /* [0, 1] smooth siphon extension when filtering */
+    float brood_timer; /* >0 while brooding live juvenile inside gills (Sphaeriidae) */
+    float move_timer;  /* Occasional slow foot crawl into open sand */
+    float phase;
+    bool closed;       /* Shell clamped shut (low-metabolism dormancy in clear/toxic water) */
+    uint8_t tint;      /* 0=warm ochre-tan, 1=olive-pearl, 2=sandy-slate */
+} Clam;
+
 typedef enum {
     MICRO_OSTRACOD = 0, /* Round little seed shrimp */
     MICRO_COPEPOD  = 1  /* Darting cyclops/copepod */
@@ -206,6 +225,28 @@ typedef struct {
 } Pebble;
 
 typedef struct {
+    bool active;
+    float x;       /* Horizontal center */
+    float base_y;  /* Embedded base y (slightly below substrate_y) */
+    float rx;      /* Half-width [10..28] */
+    float ry;      /* Height above base_y [10..28] */
+    float tilt;    /* Ridge asymmetry [-0.35..0.35] */
+    float biofilm; /* Surface aufwuchs patina [0..1] */
+    uint8_t shade; /* Stone mineral palette variant (0..2) */
+    uint8_t seed;  /* Deterministic facet shape seed */
+} Rock;
+
+typedef struct {
+    bool active;
+    float x0, y0;  /* Limb start point */
+    float cx, cy;  /* Quadratic Bezier control point */
+    float x1, y1;  /* Limb tip point */
+    float r0, r1;  /* Half-thickness at start and tip */
+    float biofilm; /* Driftwood surface aufwuchs/biofilm [0..1] */
+    uint8_t shade; /* Bark tone variant (0..2) */
+} WoodSeg;
+
+typedef struct {
     float light;       /* Local light reaching cell [0, 1] */
     float o2;          /* Dissolved oxygen [0, 1.4], ~0.8 healthy */
     float ammonia;     /* NH3/NH4+ from mineralization & waste [0, 1.5] */
@@ -229,6 +270,7 @@ typedef struct {
     int snails;
     int eggs;
     int shrimp;
+    int clams;
     int microfauna;
     int hydra;
     int bubbles;
@@ -252,6 +294,9 @@ typedef struct {
     float env_agitation;   /* [0, 1] smoothed CPU load (drives surface ripples & O2 exchange) */
     bool  env_on_ac;       /* True on AC mains, false on battery */
 
+    /* Hardscape water chemistry: subtle amber tannins leached from submerged driftwood */
+    float tannin_level;    /* [0, 0.35] warm blackwater hue & slight light softening */
+
     /* Dynamic tank geometry */
     int width;
     int height;
@@ -261,6 +306,8 @@ typedef struct {
     int bio_w;
     int bio_h;
     int num_pebbles;
+    int num_rocks;
+    int num_wood;
 
     /* Dynamically allocated spatial fields */
     float *substrate_y;    /* [width] */
@@ -276,11 +323,14 @@ typedef struct {
     Snail snails[MAX_SNAILS];
     EggClutch eggs[MAX_EGGS];
     Shrimp shrimp[MAX_SHRIMP];
+    Clam clams[MAX_CLAMS];
     Microfauna microfauna[MAX_MICROFAUNA];
     Hydra hydra[MAX_HYDRA];
     Bubble bubbles[MAX_BUBBLES];
     Mote motes[MAX_MOTES];
     Pebble pebbles[MAX_PEBBLES];
+    Rock rocks[MAX_ROCKS];
+    WoodSeg wood[MAX_WOOD_SEGS];
     Propagule propagules[MAX_PROPAGULES];
 
     SimStats stats;
@@ -296,12 +346,21 @@ bool sim_resize(Sim *s, int new_w, int new_h);
 void sim_destroy(Sim *s);
 
 /* Optional manual aquarist restock of a founder cohort ("plants", "duckweed",
- * "worms", "snails", "shrimp", "micro", "hydra", or "all"). Returns count added. */
+ * "worms", "snails", "shrimp", "clams", "micro", "hydra", or "all"). Returns count added. */
 int sim_restock(Sim *s, const char *guild);
 
 void sim_set_sysenv(Sim *s, float heat, float agitation, bool on_ac);
 void sim_step(Sim *s, float dt, float ambient_light, float season_temp);
 void sim_step_coarse(Sim *s, float dt, float ambient_light, float season_temp, float max_substep);
 float sim_substrate_y_at(const Sim *s, float x);
+
+/* Hardscape geometry queries (shared between simulation physics and pixel-art renderer) */
+float sim_rock_top_y(const Rock *r, float x);
+bool  sim_point_in_rock(const Sim *s, float x, float y);
+bool  sim_rock_blocks_root(const Sim *s, float x);
+float sim_wood_seg_dist(const WoodSeg *w, float x, float y, float *t_out, float *r_out);
+bool  sim_point_on_wood(const Sim *s, float x, float y, int *seg_idx);
+float sim_surface_y_at(const Sim *s, float x, bool *on_hardscape);
+void  sim_generate_hardscape(Sim *s);
 
 #endif /* DESKARIUM_SIM_H */

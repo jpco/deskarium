@@ -99,6 +99,282 @@ float sim_substrate_y_at(const Sim *s, float x) {
     return s->substrate_y[ix];
 }
 
+/* --- Hardscape geometry queries (shared by simulation physics & renderer) --- */
+
+float sim_rock_top_y(const Rock *r, float x) {
+    if (!r || !r->active || r->rx < 1.0f) return 1e6f;
+    float u = (x - r->x) / r->rx;
+    if (u <= -1.0f || u >= 1.0f) return 1e6f;
+    float dome = sqrtf(fmaxf(0.0f, 1.0f - u * u));
+    /* Subtle ridge tilt & deterministic multi-facet rock silhouette */
+    float s0 = (float)r->seed * 0.73f;
+    float facet = 1.0f + 0.11f * sinf(u * 4.4f + s0) + 0.07f * cosf(u * 7.8f + s0 * 1.9f);
+    float ridge = clampf(dome * (1.0f + r->tilt * u) * facet, 0.0f, 1.15f);
+    return r->base_y - r->ry * ridge;
+}
+
+bool sim_point_in_rock(const Sim *s, float x, float y) {
+    for (int i = 0; i < s->num_rocks && i < MAX_ROCKS; i++) {
+        const Rock *r = &s->rocks[i];
+        if (!r->active) continue;
+        if (fabsf(x - r->x) >= r->rx) continue;
+        float top_y = sim_rock_top_y(r, x);
+        float bot_y = r->base_y + r->ry * 0.35f;
+        if (y >= top_y && y <= bot_y) return true;
+    }
+    return false;
+}
+
+bool sim_rock_blocks_root(const Sim *s, float x) {
+    for (int i = 0; i < s->num_rocks && i < MAX_ROCKS; i++) {
+        const Rock *r = &s->rocks[i];
+        if (!r->active) continue;
+        if (fabsf(x - r->x) < r->rx * 0.86f) return true;
+    }
+    return false;
+}
+
+static inline void bezier_pt(const WoodSeg *w, float t, float *ox, float *oy) {
+    float omt = 1.0f - t;
+    *ox = omt * omt * w->x0 + 2.0f * omt * t * w->cx + t * t * w->x1;
+    *oy = omt * omt * w->y0 + 2.0f * omt * t * w->cy + t * t * w->y1;
+}
+
+float sim_wood_seg_dist(const WoodSeg *w, float x, float y, float *t_out, float *r_out) {
+    if (!w || !w->active) return 1e6f;
+    /* Fast AABB reject */
+    float pad = fmaxf(w->r0, w->r1) + 4.0f;
+    float minx = fminf(w->x0, fminf(w->cx, w->x1)) - pad;
+    float maxx = fmaxf(w->x0, fmaxf(w->cx, w->x1)) + pad;
+    float miny = fminf(w->y0, fminf(w->cy, w->y1)) - pad;
+    float maxy = fmaxf(w->y0, fmaxf(w->cy, w->y1)) + pad;
+    if (x < minx || x > maxx || y < miny || y > maxy) return 1e6f;
+
+    float best_d2 = 1e12f;
+    float best_t = 0.0f;
+    const int N = 10;
+    float px = w->x0, py = w->y0;
+    for (int k = 1; k <= N; k++) {
+        float t1 = (float)k / (float)N;
+        float t0 = (float)(k - 1) / (float)N;
+        float qx, qy;
+        bezier_pt(w, t1, &qx, &qy);
+        float vx = qx - px, vy = qy - py;
+        float len2 = vx * vx + vy * vy;
+        float u = (len2 > 1e-5f) ? clampf(((x - px) * vx + (y - py) * vy) / len2, 0.0f, 1.0f) : 0.0f;
+        float cx = px + vx * u, cy = py + vy * u;
+        float dx = x - cx, dy = y - cy;
+        float d2 = dx * dx + dy * dy;
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best_t = t0 + (t1 - t0) * u;
+        }
+        px = qx;
+        py = qy;
+    }
+    if (t_out) *t_out = best_t;
+    if (r_out) *r_out = w->r0 + (w->r1 - w->r0) * best_t;
+    return sqrtf(best_d2);
+}
+
+bool sim_point_on_wood(const Sim *s, float x, float y, int *seg_idx) {
+    for (int i = 0; i < s->num_wood && i < MAX_WOOD_SEGS; i++) {
+        const WoodSeg *w = &s->wood[i];
+        if (!w->active) continue;
+        float t, r;
+        float d = sim_wood_seg_dist(w, x, y, &t, &r);
+        if (d <= r) {
+            if (seg_idx) *seg_idx = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+float sim_surface_y_at(const Sim *s, float x, bool *on_hardscape) {
+    float best_y = sim_substrate_y_at(s, x);
+    bool hard = false;
+
+    for (int i = 0; i < s->num_rocks && i < MAX_ROCKS; i++) {
+        float ry = sim_rock_top_y(&s->rocks[i], x);
+        if (ry < best_y && ry > (float)s->waterline_y + 8.0f) {
+            best_y = ry;
+            hard = true;
+        }
+    }
+
+    for (int i = 0; i < s->num_wood && i < MAX_WOOD_SEGS; i++) {
+        const WoodSeg *w = &s->wood[i];
+        if (!w->active) continue;
+        float pad = fmaxf(w->r0, w->r1) + 2.0f;
+        float minx = fminf(w->x0, fminf(w->cx, w->x1)) - pad;
+        float maxx = fmaxf(w->x0, fmaxf(w->cx, w->x1)) + pad;
+        if (x < minx || x > maxx) continue;
+
+        /* Only anchor moss/shrimp on substantial boughs (r >= 1.5), not vertical 1px twig tips */
+        for (int k = 0; k <= 12; k++) {
+            float t = (float)k / 12.0f;
+            float bx, by;
+            bezier_pt(w, t, &bx, &by);
+            float r = w->r0 + (w->r1 - w->r0) * t;
+            if (r < 1.5f) continue;
+            if (fabsf(bx - x) <= r + 1.2f) {
+                float top = by - r * 0.85f;
+                if (top < best_y && top > (float)s->waterline_y + 10.0f) {
+                    best_y = top;
+                    hard = true;
+                }
+            }
+        }
+    }
+
+    if (on_hardscape) *on_hardscape = hard;
+    return best_y;
+}
+
+static void add_rock(Sim *s, float x, float rx, float ry, float tilt, uint8_t shade) {
+    if (s->num_rocks >= MAX_ROCKS) return;
+    x = clampf(x, rx + 6.0f, (float)s->width - rx - 6.0f);
+    float sy = sim_substrate_y_at(s, x);
+    Rock *r = &s->rocks[s->num_rocks++];
+    r->active = true;
+    r->x = x;
+    r->base_y = sy + clampf(ry * 0.25f, 2.5f, 5.5f);
+    r->rx = rx;
+    r->ry = ry;
+    r->tilt = clampf(tilt, -0.32f, 0.32f);
+    r->biofilm = rng_range(s, 0.08f, 0.22f);
+    r->shade = shade;
+    r->seed = (uint8_t)(rng_u64(s) & 255U);
+
+    /* Gently mound substrate around the base of embedded boulders */
+    int x0 = clampi((int)floorf(x - rx * 1.25f), 0, s->width - 1);
+    int x1 = clampi((int)ceilf(x + rx * 1.25f), 0, s->width - 1);
+    float sub_min = (float)s->height * 0.72f;
+    for (int ix = x0; ix <= x1; ix++) {
+        float u = ((float)ix - x) / fmaxf(1.0f, rx * 1.25f);
+        float w = fmaxf(0.0f, 1.0f - u * u);
+        s->substrate_y[ix] = fmaxf(sub_min, s->substrate_y[ix] - 2.2f * w * w);
+    }
+}
+
+static void add_wood_seg(Sim *s, float x0, float y0, float cx, float cy,
+                         float x1, float y1, float r0, float r1, uint8_t shade) {
+    if (s->num_wood >= MAX_WOOD_SEGS) return;
+    float wl_lim = (float)s->waterline_y + 10.0f;
+    WoodSeg *w = &s->wood[s->num_wood++];
+    w->active = true;
+    w->x0 = clampf(x0, 6.0f, (float)s->width - 6.0f);
+    w->y0 = fmaxf(wl_lim, y0);
+    w->cx = clampf(cx, 6.0f, (float)s->width - 6.0f);
+    w->cy = fmaxf(wl_lim, cy);
+    w->x1 = clampf(x1, 6.0f, (float)s->width - 6.0f);
+    w->y1 = fmaxf(wl_lim, y1);
+    w->r0 = r0;
+    w->r1 = r1;
+    w->biofilm = rng_range(s, 0.14f, 0.30f);
+    w->shade = shade;
+}
+
+void sim_generate_hardscape(Sim *s) {
+    memset(s->rocks, 0, sizeof(s->rocks));
+    memset(s->wood, 0, sizeof(s->wood));
+    s->num_rocks = 0;
+    s->num_wood = 0;
+
+    float W = (float)s->width;
+    float H = (float)s->height;
+    float hscale = clampf(H / (float)DEFAULT_TANK_H, 0.65f, 1.75f);
+    float wscale = clampf(W / (float)DEFAULT_TANK_W, 0.38f, 2.2f);
+
+    /* Rule-of-thirds Nature Aquarium focal composition */
+    bool left_focus = ((rng_u64(s) & 1U) == 0);
+    float dir = left_focus ? 1.0f : -1.0f;
+    float focal_x = left_focus ? rng_range(s, W * 0.24f, W * 0.36f)
+                               : rng_range(s, W * 0.64f, W * 0.76f);
+    float counter_x = left_focus ? rng_range(s, W * 0.72f, W * 0.85f)
+                                 : rng_range(s, W * 0.15f, W * 0.28f);
+
+    /* Primary river boulder + companion framing stone */
+    float r1_rx = rng_range(s, 19.0f, 26.0f) * hscale;
+    float r1_ry = rng_range(s, 18.0f, 26.0f) * hscale;
+    uint8_t base_stone = (uint8_t)(rng_u64(s) % 3U);
+    add_rock(s, focal_x, r1_rx, r1_ry, dir * rng_range(s, 0.12f, 0.28f), base_stone);
+
+    float r2_rx = rng_range(s, 11.0f, 16.0f) * hscale;
+    float r2_ry = rng_range(s, 10.0f, 15.0f) * hscale;
+    add_rock(s, focal_x - dir * (r1_rx * 0.72f + r2_rx * 0.45f), r2_rx, r2_ry,
+             -dir * rng_range(s, 0.08f, 0.22f), (uint8_t)((base_stone + 1) % 3));
+
+    /* Counterweight accent boulder on opposite third */
+    float r3_rx = rng_range(s, 14.0f, 21.0f) * hscale;
+    float r3_ry = rng_range(s, 13.0f, 19.0f) * hscale;
+    add_rock(s, counter_x, r3_rx, r3_ry, -dir * rng_range(s, 0.10f, 0.26f), base_stone);
+
+    /* Extra flanking stone on wide monitors */
+    if (s->width >= 440) {
+        float r4_rx = rng_range(s, 9.0f, 14.0f) * hscale;
+        float r4_ry = rng_range(s, 8.0f, 12.0f) * hscale;
+        add_rock(s, counter_x + dir * (r3_rx * 0.85f + r4_rx * 0.40f), r4_rx, r4_ry,
+                 dir * 0.15f, (uint8_t)((base_stone + 2) % 3));
+    }
+
+    /* Gnarled bogwood centerpiece arching out from primary stone cluster */
+    float sy_base = sim_substrate_y_at(s, focal_x);
+    float depth = fmaxf(44.0f, sy_base - (float)s->waterline_y - 12.0f);
+    float span = clampf(rng_range(s, 64.0f, 92.0f) * clampf(wscale, 0.75f, 1.35f), 42.0f, W * 0.34f);
+    float arch_h = clampf(rng_range(s, depth * 0.24f, depth * 0.36f), 18.0f, 44.0f);
+    uint8_t wshade = (uint8_t)(rng_u64(s) % 3U);
+
+    /* Seg 0: thick main root-arch spanning outward (creates shaded cave underneath!) */
+    float wx0 = focal_x + dir * (r1_rx * 0.25f);
+    float wy0 = sy_base + 1.5f;
+    float wcx = wx0 + dir * span * 0.44f;
+    float wcy = sy_base - arch_h * 1.18f;
+    float wx1 = wx0 + dir * span;
+    float wy1 = sim_substrate_y_at(s, wx1) - arch_h * 0.28f;
+    add_wood_seg(s, wx0, wy0, wcx, wcy, wx1, wy1, 4.8f * hscale, 2.0f * hscale, wshade);
+
+    /* Seg 1: dramatic upper sweeping bough forking from arch crest */
+    float fx1, fy1;
+    bezier_pt(&s->wood[0], 0.42f, &fx1, &fy1);
+    float ux1 = fx1 + dir * span * rng_range(s, 0.42f, 0.62f);
+    float uy1 = sy_base - clampf(depth * rng_range(s, 0.46f, 0.64f), 32.0f, depth * 0.72f);
+    float ucx = fx1 + dir * span * 0.24f;
+    float ucy = fy1 - arch_h * 0.65f;
+    add_wood_seg(s, fx1, fy1, ucx, ucy, ux1, uy1, 3.2f * hscale, 1.0f * hscale, wshade);
+
+    /* Seg 2: secondary anchoring root descending into sand near the primary stone */
+    float fx2, fy2;
+    bezier_pt(&s->wood[0], 0.28f, &fx2, &fy2);
+    float rx_end = fx2 - dir * rng_range(s, 18.0f, 28.0f) * hscale;
+    float ry_end = sim_substrate_y_at(s, rx_end) + 1.5f;
+    add_wood_seg(s, fx2, fy2, (fx2 + rx_end) * 0.5f, fy2 + 4.0f, rx_end, ry_end,
+                 2.8f * hscale, 1.4f * hscale, wshade);
+
+    /* Seg 3: delicate upper fork twig branching off upper bough */
+    float fx3, fy3;
+    bezier_pt(&s->wood[1], 0.52f, &fx3, &fy3);
+    float tx1 = fx3 - dir * rng_range(s, 14.0f, 24.0f) * hscale;
+    float ty1 = fmaxf((float)s->waterline_y + 14.0f, fy3 - rng_range(s, 14.0f, 22.0f) * hscale);
+    add_wood_seg(s, fx3, fy3, (fx3 + tx1) * 0.5f - dir * 2.0f, fy3 - 6.0f * hscale,
+                 tx1, ty1, 1.8f * hscale, 0.8f * hscale, wshade);
+
+    /* On wide monitors, add a smaller secondary root branch near the counterweight stone */
+    if (s->width >= 440) {
+        float sy_c = sim_substrate_y_at(s, counter_x);
+        float cspan = rng_range(s, 36.0f, 52.0f) * hscale;
+        float cx0 = counter_x - dir * (r3_rx * 0.25f);
+        float cy0 = sy_c + 1.0f;
+        float cx1 = cx0 - dir * cspan;
+        float cy1 = sy_c - clampf(depth * 0.34f, 22.0f, 44.0f);
+        add_wood_seg(s, cx0, cy0, (cx0 + cx1) * 0.5f, sy_c - 18.0f * hscale,
+                     cx1, cy1, 3.0f * hscale, 1.1f * hscale, (uint8_t)((wshade + 1) % 3));
+    }
+
+    s->tannin_level = 0.16f;
+}
+
 static bool cell_is_substrate(const Sim *s, int gx, int gy) {
     float cx = (gx + 0.5f) * GRID_CELL;
     float cy = (gy + 0.5f) * GRID_CELL;
@@ -195,35 +471,40 @@ static PropaguleKind plant_to_propagule(PlantKind k) {
 }
 
 static int spawn_plant(Sim *s, PlantKind kind, float x, float height, float energy, float init_age_frac) {
+    float cx = clampf(x, 10.0f, (float)s->width - 10.0f);
+    /* Rooted species cannot sprout through solid river boulders; Java moss is an epiphyte & can! */
+    if (kind != PLANT_MOSS && sim_rock_blocks_root(s, cx)) {
+        return -1;
+    }
     for (int i = 0; i < MAX_PLANTS; i++) {
         if (!s->plants[i].active) {
             Plant *p = &s->plants[i];
             p->active = true;
             p->kind = kind;
-            p->x = clampf(x, 10.0f, (float)s->width - 10.0f);
-            float sy = sim_substrate_y_at(s, p->x);
+            p->x = cx;
+            float sy = (kind == PLANT_MOSS) ? sim_surface_y_at(s, p->x, NULL) : sim_substrate_y_at(s, p->x);
             float depth = fmaxf(28.0f, sy - (float)s->waterline_y - 6.0f);
             float sub_thick = fmaxf(12.0f, (float)s->height - sy);
 
             if (kind == PLANT_VAL) {
                 p->max_height = rng_range(s, depth * 0.56f, depth * 0.88f);
                 p->height = clampf(height, 6.0f, p->max_height);
-                p->max_age = rng_range(s, 4200.0f, 8600.0f);
+                p->max_age = rng_range(s, 14000.0f, 26000.0f);
                 p->root_depth = rng_range(s, sub_thick * 0.34f, sub_thick * 0.70f);
             } else if (kind == PLANT_STEM) {
                 p->max_height = rng_range(s, depth * 0.52f, depth * 0.92f);
                 p->height = clampf(height, 6.0f, p->max_height);
-                p->max_age = rng_range(s, 3600.0f, 7200.0f);
+                p->max_age = rng_range(s, 11000.0f, 21000.0f);
                 p->root_depth = rng_range(s, sub_thick * 0.22f, sub_thick * 0.50f);
             } else if (kind == PLANT_CRYPT) {
                 p->max_height = clampf(rng_range(s, depth * 0.12f, depth * 0.22f), 11.0f, 26.0f);
                 p->height = clampf(height, 5.0f, p->max_height);
-                p->max_age = rng_range(s, 6200.0f, 13000.0f);
+                p->max_age = rng_range(s, 18000.0f, 34000.0f);
                 p->root_depth = rng_range(s, sub_thick * 0.42f, sub_thick * 0.80f);
             } else { /* PLANT_MOSS */
                 p->max_height = clampf(rng_range(s, depth * 0.055f, depth * 0.105f), 5.5f, 13.0f);
                 p->height = clampf(height, 3.5f, p->max_height);
-                p->max_age = rng_range(s, 7000.0f, 15000.0f);
+                p->max_age = rng_range(s, 20000.0f, 38000.0f);
                 p->root_depth = rng_range(s, 2.0f, 3.5f);
             }
             p->energy = clampf(energy, 0.25f, 1.0f);
@@ -345,6 +626,42 @@ static int spawn_shrimp(Sim *s, float x, float y, float size, float energy, floa
     return -1;
 }
 
+static int spawn_clam(Sim *s, float x, float size, float energy, float init_age_frac) {
+    float cx = clampf(x, 12.0f, (float)s->width - 12.0f);
+    /* Steer spawning clams out of solid river boulders into open sand */
+    if (sim_rock_blocks_root(s, cx)) {
+        for (int r = 0; r < s->num_rocks && r < MAX_ROCKS; r++) {
+            const Rock *rk = &s->rocks[r];
+            if (rk->active && fabsf(cx - rk->x) < rk->rx * 0.86f) {
+                float dir = (cx >= rk->x) ? 1.0f : -1.0f;
+                cx = clampf(rk->x + dir * (rk->rx + 4.0f), 12.0f, (float)s->width - 12.0f);
+                break;
+            }
+        }
+        if (sim_rock_blocks_root(s, cx)) return -1;
+    }
+    for (int i = 0; i < MAX_CLAMS; i++) {
+        if (!s->clams[i].active) {
+            Clam *cl = &s->clams[i];
+            cl->active = true;
+            cl->x = cx;
+            cl->y = sim_substrate_y_at(s, cl->x) + 1.5f;
+            cl->energy = clampf(energy, 0.35f, 1.0f);
+            cl->size = clampf(size, 0.55f, 1.15f);
+            cl->max_age = rng_range(s, 16000.0f, 32000.0f);
+            cl->age = clampf(init_age_frac, 0.0f, 0.65f) * cl->max_age;
+            cl->siphon = 0.7f;
+            cl->brood_timer = 0.0f;
+            cl->move_timer = rng_range(s, 30.0f, 120.0f);
+            cl->phase = rng_range(s, 0.0f, (float)(2.0 * M_PI));
+            cl->closed = false;
+            cl->tint = (uint8_t)(rng_u64(s) % 3U);
+            return i;
+        }
+    }
+    return -1;
+}
+
 static int spawn_micro(Sim *s, float x, float y, float energy, float init_age_frac) {
     for (int i = 0; i < MAX_MICROFAUNA; i++) {
         if (!s->microfauna[i].active) {
@@ -367,14 +684,47 @@ static int spawn_micro(Sim *s, float x, float y, float energy, float init_age_fr
 }
 
 static int spawn_hydra(Sim *s, float x, float y, int plant_idx, float plant_frac, float energy, float init_age_frac) {
+    float hx = clampf(x, 10.0f, (float)s->width - 10.0f);
+    float sy = sim_substrate_y_at(s, hx);
+    float pfrac = clampf(plant_frac, 0.35f, 0.85f);
+    float hy;
+    if (plant_idx <= -2) {
+        int di = -(plant_idx + 2);
+        if (di >= 0 && di < MAX_DUCKWEED && s->duckweed[di].active) {
+            hx = s->duckweed[di].x;
+            hy = (float)s->waterline_y + s->duckweed[di].root_len * pfrac;
+        } else {
+            plant_idx = -1;
+            hy = clampf(y, (float)s->waterline_y + 14.0f, sy - 8.0f);
+        }
+    } else if (plant_idx >= 0 && plant_idx < MAX_PLANTS && s->plants[plant_idx].active) {
+        hx = s->plants[plant_idx].x;
+        sy = sim_substrate_y_at(s, hx);
+        hy = clampf(sy - s->plants[plant_idx].height * pfrac, (float)s->waterline_y + 10.0f, sy - 6.0f);
+    } else {
+        hy = clampf(y, (float)s->waterline_y + 14.0f, sy - 8.0f);
+    }
+
+    /* Physical sessile polyp spacing: prevent multiple Hydra from stacking on the same spot
+     * (and cap at 1 polyp per drifting duckweed frond root) */
+    for (int i = 0; i < MAX_HYDRA; i++) {
+        const Hydra *o = &s->hydra[i];
+        if (!o->active) continue;
+        if (plant_idx <= -2 && o->plant_idx == plant_idx) return -1;
+        if (plant_idx >= 0 && o->plant_idx == plant_idx && fabsf(o->plant_frac - pfrac) < 0.14f) return -1;
+        float dx = o->x - hx, dy = o->y - hy;
+        if (dx * dx + dy * dy < 49.0f) return -1; /* 7 px minimum polyp separation */
+    }
+
     for (int i = 0; i < MAX_HYDRA; i++) {
         if (!s->hydra[i].active) {
             Hydra *h = &s->hydra[i];
             h->active = true;
-            h->x = clampf(x, 10.0f, (float)s->width - 10.0f);
-            float sy = sim_substrate_y_at(s, h->x);
-            h->y = clampf(y, (float)s->waterline_y + 14.0f, sy - 8.0f);
-            h->angle = rng_range(s, -1.1f, 1.1f) - (float)(M_PI * 0.5);
+            h->x = hx;
+            h->y = hy;
+            h->angle = (plant_idx <= -2)
+                ? ((float)(M_PI * 0.5) + rng_range(s, -0.35f, 0.35f))
+                : (rng_range(s, -1.1f, 1.1f) - (float)(M_PI * 0.5));
             h->length = rng_range(s, 5.0f, 8.0f);
             h->energy = clampf(energy, 0.4f, 1.0f);
             h->max_age = rng_range(s, 1800.0f, 4400.0f);
@@ -382,7 +732,7 @@ static int spawn_hydra(Sim *s, float x, float y, int plant_idx, float plant_frac
             h->phase = rng_range(s, 0.0f, 6.28f);
             h->digest_flash = 0.0f;
             h->plant_idx = plant_idx;
-            h->plant_frac = clampf(plant_frac, 0.35f, 0.85f);
+            h->plant_frac = pfrac;
             return i;
         }
     }
@@ -475,6 +825,9 @@ void sim_init_sized(Sim *s, int width, int height, uint64_t seed) {
         s->strata_offset[x] = (9.0f + 3.0f * sinf(u * 3.0f * (float)M_PI + p2 * 0.7f)) * amp_scale;
     }
 
+    /* Generate natural river-boulder & driftwood hardscape (mounds sand gently at bases) */
+    sim_generate_hardscape(s);
+
     s->num_pebbles = scaled_cap(38, wscale, MAX_PEBBLES);
     for (int i = 0; i < s->num_pebbles; i++) {
         float px = rng_range(s, 6.0f, (float)s->width - 6.0f);
@@ -541,18 +894,40 @@ void sim_init_sized(Sim *s, int width, int height, uint64_t seed) {
         float band = (float)(i % 3);
         float lo = (band == 0.0f) ? 0.06f : ((band == 1.0f) ? 0.38f : 0.70f);
         float hi = (band == 0.0f) ? 0.30f : ((band == 1.0f) ? 0.64f : 0.94f);
-        float x = rng_range(s, (float)s->width * lo, (float)s->width * hi);
-        float depth = fmaxf(28.0f, sim_substrate_y_at(s, x) - (float)s->waterline_y);
         PlantKind kind = (i % 2 == 0) ? PLANT_VAL : PLANT_STEM;
-        spawn_plant(s, kind, x, rng_range(s, depth * 0.22f, depth * 0.66f),
-                    rng_range(s, 0.55f, 0.9f), rng_range(s, 0.05f, 0.70f));
+        for (int tries = 0; tries < 8; tries++) {
+            float x = rng_range(s, (float)s->width * lo, (float)s->width * hi);
+            if (sim_rock_blocks_root(s, x)) continue;
+            float depth = fmaxf(28.0f, sim_substrate_y_at(s, x) - (float)s->waterline_y);
+            if (spawn_plant(s, kind, x, rng_range(s, depth * 0.22f, depth * 0.66f),
+                            rng_range(s, 0.55f, 0.9f), rng_range(s, 0.05f, 0.70f)) >= 0) {
+                break;
+            }
+        }
     }
     int num_init_under = scaled_cap(10, wscale, MAX_PLANTS / 4);
     for (int i = 0; i < num_init_under; i++) {
-        float x = rng_range(s, (float)s->width * 0.06f, (float)s->width * 0.94f);
         PlantKind kind = (i % 2 == 0) ? PLANT_CRYPT : PLANT_MOSS;
         float init_h = (kind == PLANT_CRYPT) ? rng_range(s, 9.0f, 18.0f) : rng_range(s, 4.5f, 9.5f);
-        spawn_plant(s, kind, x, init_h, rng_range(s, 0.55f, 0.9f), rng_range(s, 0.05f, 0.60f));
+        /* Seed the first couple moss cushions directly onto driftwood/boulders as natural epiphytes */
+        if (kind == PLANT_MOSS && i <= 3 && s->num_wood > 0 && s->num_rocks > 0) {
+            float hx;
+            if (i == 1) {
+                float mx, my;
+                bezier_pt(&s->wood[0], rng_range(s, 0.35f, 0.68f), &mx, &my);
+                hx = mx;
+            } else {
+                hx = s->rocks[0].x + rng_range(s, -s->rocks[0].rx * 0.45f, s->rocks[0].rx * 0.45f);
+            }
+            spawn_plant(s, PLANT_MOSS, hx, init_h, rng_range(s, 0.65f, 0.92f), rng_range(s, 0.05f, 0.45f));
+            continue;
+        }
+        for (int tries = 0; tries < 8; tries++) {
+            float x = rng_range(s, (float)s->width * 0.06f, (float)s->width * 0.94f);
+            if (spawn_plant(s, kind, x, init_h, rng_range(s, 0.55f, 0.9f), rng_range(s, 0.05f, 0.60f)) >= 0) {
+                break;
+            }
+        }
     }
     int num_init_plants = num_init_canopy;
 
@@ -582,6 +957,13 @@ void sim_init_sized(Sim *s, int width, int height, uint64_t seed) {
         float sx = rng_range(s, 18.0f, (float)s->width - 18.0f);
         float sy = sim_substrate_y_at(s, sx) - rng_range(s, 4.0f, 32.0f);
         spawn_shrimp(s, sx, sy, rng_range(s, 0.78f, 1.02f), rng_range(s, 0.60f, 0.95f), rng_range(s, 0.0f, 0.65f));
+    }
+
+    int num_init_clams = scaled_cap(4, wscale, MAX_CLAMS / 3);
+    for (int i = 0; i < num_init_clams; i++) {
+        float cx = 24.0f + ((float)i + 0.5f) * ((float)(s->width - 48) / (float)num_init_clams)
+                 + rng_range(s, -14.0f, 14.0f);
+        spawn_clam(s, cx, rng_range(s, 0.72f, 1.05f), rng_range(s, 0.60f, 0.92f), rng_range(s, 0.0f, 0.55f));
     }
 
     int num_init_micro = scaled_cap(28, ascale, MAX_MICROFAUNA / 2);
@@ -782,6 +1164,29 @@ bool sim_resize(Sim *s, int new_w, int new_h) {
                        nsub + 1.0f, (float)new_h - 3.0f);
     }
 
+    for (int i = 0; i < s->num_rocks && i < MAX_ROCKS; i++) {
+        Rock *r = &s->rocks[i];
+        if (!r->active) continue;
+        r->rx = clampf(r->rx * sx, 7.0f, (float)new_w * 0.18f);
+        r->ry = clampf(r->ry * sy_ratio, 7.0f, (float)new_h * 0.24f);
+        r->x = clampf(r->x * sx, r->rx + 4.0f, (float)new_w - r->rx - 4.0f);
+        r->base_y = sim_substrate_y_at(s, r->x) + clampf(r->ry * 0.25f, 2.0f, 5.5f);
+    }
+
+    for (int i = 0; i < s->num_wood && i < MAX_WOOD_SEGS; i++) {
+        WoodSeg *w = &s->wood[i];
+        if (!w->active) continue;
+        float ox0 = w->x0, ocx = w->cx, ox1 = w->x1;
+        w->x0 = clampf(ox0 * sx, 6.0f, (float)new_w - 6.0f);
+        w->cx = clampf(ocx * sx, 6.0f, (float)new_w - 6.0f);
+        w->x1 = clampf(ox1 * sx, 6.0f, (float)new_w - 6.0f);
+        REMAP_WATER_Y(ox0, w->y0, w->x0);
+        REMAP_WATER_Y(ocx, w->cy, w->cx);
+        REMAP_WATER_Y(ox1, w->y1, w->x1);
+        w->r0 = clampf(w->r0 * sy_ratio, 1.0f, 9.0f);
+        w->r1 = clampf(w->r1 * sy_ratio, 0.7f, 6.0f);
+    }
+
     for (int i = 0; i < MAX_PLANTS; i++) {
         Plant *p = &s->plants[i];
         if (!p->active) continue;
@@ -845,6 +1250,13 @@ bool sim_resize(Sim *s, int new_w, int new_h) {
         REMAP_WATER_Y(ox, sh->y, sh->x);
     }
 
+    for (int i = 0; i < MAX_CLAMS; i++) {
+        Clam *cl = &s->clams[i];
+        if (!cl->active) continue;
+        cl->x = clampf(cl->x * sx, 12.0f, (float)new_w - 12.0f);
+        cl->y = sim_substrate_y_at(s, cl->x) + (cl->closed ? 2.2f : 1.5f);
+    }
+
     for (int i = 0; i < MAX_MICROFAUNA; i++) {
         Microfauna *m = &s->microfauna[i];
         if (!m->active) continue;
@@ -860,6 +1272,15 @@ bool sim_resize(Sim *s, int new_w, int new_h) {
             Plant *p = &s->plants[h->plant_idx];
             h->x = p->x;
             h->y = sim_substrate_y_at(s, p->x) - p->height * h->plant_frac;
+        } else if (h->plant_idx <= -2) {
+            int di = -(h->plant_idx + 2);
+            if (di >= 0 && di < MAX_DUCKWEED && s->duckweed[di].active) {
+                const Duckweed *d = &s->duckweed[di];
+                h->x = d->x;
+                h->y = (float)s->waterline_y + d->root_len * h->plant_frac;
+            } else {
+                h->plant_idx = -1;
+            }
         } else {
             float ox = h->x;
             h->x = clampf(h->x * sx, 10.0f, (float)new_w - 10.0f);
@@ -951,9 +1372,22 @@ static void step_environment(Sim *s, float dt) {
         s->surface_shade[gx] = clampf(s->surface_shade[gx] + 0.18f * s->duckweed[i].size, 0.0f, 0.78f);
     }
 
-    /* Downward light attenuation through water column */
+    /* Downward light attenuation through water column (including hardscape shade & subtle tannins) */
+    float hard_min_y = (float)s->height;
+    for (int i = 0; i < s->num_rocks && i < MAX_ROCKS; i++) {
+        if (s->rocks[i].active) hard_min_y = fminf(hard_min_y, s->rocks[i].base_y - s->rocks[i].ry * 1.15f);
+    }
+    for (int i = 0; i < s->num_wood && i < MAX_WOOD_SEGS; i++) {
+        const WoodSeg *w = &s->wood[i];
+        if (w->active) {
+            float m = fminf(w->y0, fminf(w->cy, w->y1)) - fmaxf(w->r0, w->r1) - 1.0f;
+            hard_min_y = fminf(hard_min_y, m);
+        }
+    }
+    float tannin_atten = 0.008f * s->tannin_level;
     for (int gx = 0; gx < s->grid_w; gx++) {
         float light = s->ambient_light * (1.0f - s->surface_shade[gx]);
+        float cx = (gx + 0.5f) * GRID_CELL;
         for (int gy = 0; gy < s->grid_h; gy++) {
             Cell *c = &s->grid[grid_idx(s, gx, gy)];
             if (cell_is_air(s, gy)) {
@@ -962,14 +1396,64 @@ static void step_environment(Sim *s, float dt) {
                 light *= 0.25f;
                 c->light = light;
             } else {
+                float cy = (gy + 0.5f) * GRID_CELL;
+                if (cy >= hard_min_y) {
+                    if (sim_point_in_rock(s, cx, cy)) {
+                        light *= 0.22f;
+                    } else if (sim_point_on_wood(s, cx, cy, NULL)) {
+                        /* Driftwood arches cast real shadow pockets underneath */
+                        light *= 0.55f;
+                    }
+                }
                 c->light = light;
-                /* Water absorption + suspended algae turbidity */
-                float atten = 0.030f + 0.22f * c->water_algae;
+                /* Water absorption + suspended algae turbidity + gentle driftwood tannins */
+                float atten = 0.030f + 0.22f * c->water_algae + tannin_atten;
                 light *= (1.0f - atten);
                 if (light < 0.01f) light = 0.01f;
             }
         }
     }
+
+    /* Hardscape biogeochemistry: driftwood tannins, trace carbon leaching, & wood/rock aufwuchs */
+    float wood_len = 0.0f;
+    for (int i = 0; i < s->num_wood && i < MAX_WOOD_SEGS; i++) {
+        WoodSeg *w = &s->wood[i];
+        if (!w->active) continue;
+        float dx = w->x1 - w->x0, dy = w->y1 - w->y0;
+        wood_len += sqrtf(dx * dx + dy * dy);
+        float mx, my;
+        bezier_pt(w, 0.5f, &mx, &my);
+        int gx = px_to_gx(s, mx);
+        int gy = px_to_gy(s, my);
+        while (gy > 0 && cell_is_substrate(s, gx, gy)) gy--;
+        Cell *c = &s->grid[grid_idx(s, gx, gy)];
+        float eff_n = 1.4f * c->ammonia + 0.8f * c->nitrate;
+        /* Driftwood carbon + light + dissolved N foster rich grazing biofilm/aufwuchs */
+        float w_grow = (0.0011f + 0.0045f * (c->light / (c->light + 0.25f)) * (eff_n / (eff_n + 0.16f)))
+                     * (1.0f - w->biofilm) * dt;
+        float w_slough = w->biofilm * w->biofilm * 0.0006f * dt;
+        w->biofilm = clampf(w->biofilm + w_grow - w_slough, 0.0f, 1.0f);
+        /* Trace organic shedding at wood base feeds local detritus gently without creating NH3 spikes */
+        int bgx = px_to_gx(s, w->x0);
+        int bgy = px_to_gy(s, sim_substrate_y_at(s, w->x0) + 3.0f);
+        Cell *cb = &s->grid[grid_idx(s, bgx, bgy)];
+        cb->detritus = clampf(cb->detritus + (0.00006f + w_slough * 0.08f) * dt, 0.0f, 2.0f);
+    }
+    for (int i = 0; i < s->num_rocks && i < MAX_ROCKS; i++) {
+        Rock *r = &s->rocks[i];
+        if (!r->active) continue;
+        int gx = px_to_gx(s, r->x);
+        int gy = px_to_gy(s, sim_rock_top_y(r, r->x) - 2.0f);
+        while (gy > 0 && cell_is_substrate(s, gx, gy)) gy--;
+        Cell *c = &s->grid[grid_idx(s, gx, gy)];
+        float eff_n = 1.4f * c->ammonia + 0.8f * c->nitrate;
+        float r_grow = 0.0040f * (c->light / (c->light + 0.25f)) * (eff_n / (eff_n + 0.16f))
+                     * (1.0f - r->biofilm) * dt;
+        float r_slough = r->biofilm * r->biofilm * 0.0007f * dt;
+        r->biofilm = clampf(r->biofilm + r_grow - r_slough, 0.0f, 1.0f);
+    }
+    float target_tannin = clampf(wood_len * 0.0012f, 0.0f, 0.22f);
+    s->tannin_level += (target_tannin - s->tannin_level) * clampf(0.0008f * dt, 0.0f, 0.05f);
 
     /* Local biological chemistry per cell: two-stage nitrogen cycle + phytoplankton */
     for (int gy = 0; gy < s->grid_h; gy++) {
@@ -987,27 +1471,60 @@ static void step_environment(Sim *s, float dt) {
             float min_rate = (is_sub ? 0.0014f : 0.0009f) * o2_factor * dt;
             float mineralized = c->detritus * min_rate;
             c->detritus = clampf(c->detritus - mineralized, 0.0f, 2.0f);
-            c->ammonia  = clampf(c->ammonia  + mineralized * 0.88f, 0.0f, 1.5f);
+            c->ammonia  = clampf(c->ammonia  + mineralized * 0.98f, 0.0f, 1.5f);
             c->o2       = clampf(c->o2       - mineralized * 0.28f, 0.05f, 1.4f);
 
-            /* Stage 2: Aerobic nitrification (ammonia -> nitrate, lagged via nitrifiers pool) */
-            float nit_o2 = clampf((c->o2 - 0.12f) / 0.50f, 0.0f, 1.0f);
-            float nit_base = is_sub ? 0.026f : 0.011f;
+            /* Stage 2: Aerobic nitrification (ammonia -> nitrate, lagged via nitrifiers pool;
+             * porous soil + hardscape biofilter stays active at normal nighttime O2 levels) */
+            float nit_o2 = clampf((c->o2 - 0.08f) / 0.35f, 0.0f, 1.0f);
+            float nit_base = is_sub ? 0.032f : 0.016f;
             float nitrified = fminf(c->ammonia, c->ammonia * nit_base * c->nitrifiers * nit_o2 * dt);
             c->ammonia -= nitrified;
-            c->nitrate = clampf(c->nitrate + nitrified * 0.94f, 0.0f, 1.5f);
-            c->o2      = clampf(c->o2      - nitrified * 0.20f, 0.05f, 1.4f);
+            c->nitrate = clampf(c->nitrate + nitrified * 0.99f, 0.0f, 1.5f);
+            c->o2      = clampf(c->o2      - nitrified * 0.16f, 0.05f, 1.4f);
 
             /* Slow nitrifying bacteria growth/decay creates real cycling lag after die-offs */
-            float n_grow  = 0.0085f * c->ammonia * nit_o2 * (1.0f - c->nitrifiers) * dt;
-            float n_decay = 0.00032f * (c->nitrifiers - 0.10f) * dt;
-            c->nitrifiers = clampf(c->nitrifiers + n_grow - n_decay, 0.10f, 1.0f);
+            float n_grow  = 0.0095f * c->ammonia * nit_o2 * (1.0f - c->nitrifiers) * dt;
+            float n_decay = 0.00028f * (c->nitrifiers - 0.18f) * dt;
+            c->nitrifiers = clampf(c->nitrifiers + n_grow - n_decay, 0.18f, 1.0f);
 
-            if (!is_sub) {
-                /* Surface gas exchange near waterline (boosted by CPU-load surface ripples) */
+            if (is_sub) {
+                /* Buried Walstad organic soil (beneath the aerobic sand cap): trace humic
+                 * organic breakdown balances N2 denitrification, while deep soil (2+ cells down)
+                 * exhibits gentle sediment oxygen demand (SOD) forming a real anaerobic zone */
+                if (gy > 0 && cell_is_substrate(s, gx, gy - 1)) {
+                    if (c->detritus < 0.30f) {
+                        c->detritus = clampf(c->detritus + 0.00005f * (0.30f - c->detritus) * dt, 0.0f, 2.0f);
+                    }
+                    if (gy > 1 && cell_is_substrate(s, gx, gy - 2)) {
+                        float sod = (0.0009f + 0.0022f * c->detritus) * (c->o2 / (c->o2 + 0.08f)) * dt;
+                        c->o2 = clampf(c->o2 - sod, 0.05f, 1.4f);
+                    }
+                }
+
+                /* Stage 3: Deep-soil anaerobic denitrification (excess NO3- + organic C -> N2 gas):
+                 * Walstad nitrogen pressure-relief valve that vents excess nitrate (>0.35) in anoxic
+                 * deep soil without stripping baseline nutrients needed by plants, biofilm & algae */
+                float anoxic = clampf((0.30f - c->o2) / 0.22f, 0.0f, 1.0f);
+                float excess_no3 = fmaxf(0.0f, c->nitrate - 0.35f);
+                if (anoxic > 0.01f && excess_no3 > 0.001f) {
+                    float c_lim = (c->detritus + 0.08f) / (c->detritus + 0.24f);
+                    float denit = fminf(excess_no3, excess_no3 * 0.0065f * anoxic * c_lim * dt);
+                    c->nitrate -= denit;
+                    c->detritus = clampf(c->detritus - denit * 0.28f, 0.0f, 2.0f);
+                    if (denit > 1e-5f && rng_f(s) < denit * 0.14f) {
+                        float bx = (gx + rng_range(s, 0.15f, 0.85f)) * GRID_CELL;
+                        float bsy = sim_substrate_y_at(s, bx);
+                        spawn_bubble(s, bx, bsy - 1.0f, rng_range(s, 0.75f, 1.15f), true);
+                    }
+                }
+            } else {
+                /* Surface gas exchange near waterline: boosted by CPU-load ripples,
+                 * damped locally by thick floating duckweed mats (real air-water blanket effect) */
                 if ((gy * GRID_CELL) <= s->waterline_y + GRID_CELL) {
-                    float exch = 0.065f + 0.045f * s->env_agitation;
-                    c->o2 += (0.85f - c->o2) * (exch * dt);
+                    float mat_open = 1.0f - 0.72f * s->surface_shade[gx];
+                    float exch = (0.055f + 0.045f * s->env_agitation) * mat_open;
+                    c->o2 += (0.88f - c->o2) * (exch * dt);
                 }
 
                 /* Suspended microalgae (opportunistically thrives on ammonia spikes + nitrate) */
@@ -1035,49 +1552,48 @@ static void step_environment(Sim *s, float dt) {
         }
     }
 
-    /* Diffusion & gravity settling of detritus (warm CPU gently boosts thermal convection) */
+    /* Symmetric pairwise diffusion & gravity settling of detritus (mass-conserving across water/sand) */
     memcpy(s->grid_tmp, s->grid, (size_t)(s->grid_w * s->grid_h) * sizeof(Cell));
-    float diff_water = clampf((0.18f + 0.06f * s->env_heat + 0.03f * s->env_agitation) * dt, 0.0f, 0.28f);
-    float diff_sub   = clampf(0.025f * dt, 0.0f, 0.07f);
-    float settle     = clampf(0.12f * dt, 0.0f, 0.22f);
+    float diff_water  = clampf((0.24f + 0.06f * s->env_heat + 0.03f * s->env_agitation) * dt, 0.0f, 0.28f);
+    float diff_iface  = clampf(0.14f * dt, 0.0f, 0.22f); /* Bioturbated sand-water solute exchange */
+    float diff_sub    = clampf(0.055f * dt, 0.0f, 0.11f);
+    float diff_sub_o2 = clampf(0.012f * dt, 0.0f, 0.035f);
+    float settle      = clampf(0.12f * dt, 0.0f, 0.22f);
 
     for (int gy = 0; gy < s->grid_h; gy++) {
         if (cell_is_air(s, gy)) continue;
         for (int gx = 0; gx < s->grid_w; gx++) {
             int idx = grid_idx(s, gx, gy);
             bool is_sub = cell_is_substrate(s, gx, gy);
-            float d = is_sub ? diff_sub : diff_water;
 
             Cell *dst = &s->grid[idx];
             const Cell *src = &s->grid_tmp[idx];
 
-            float sum_o2 = 0.0f, sum_nh3 = 0.0f, sum_no3 = 0.0f, sum_a = 0.0f;
-            int nb = 0;
+            float do2 = 0.0f, dnh3 = 0.0f, dno3 = 0.0f, dalg = 0.0f;
             const int dirs[4][2] = {{-1,0}, {1,0}, {0,-1}, {0,1}};
             for (int k = 0; k < 4; k++) {
                 int nx = gx + dirs[k][0];
                 int ny = gy + dirs[k][1];
                 if (nx < 0 || nx >= s->grid_w || ny < 0 || ny >= s->grid_h) continue;
                 if (cell_is_air(s, ny)) continue;
+                bool nb_sub = cell_is_substrate(s, nx, ny);
                 const Cell *nc = &s->grid_tmp[grid_idx(s, nx, ny)];
-                sum_o2  += nc->o2;
-                sum_nh3 += nc->ammonia;
-                sum_no3 += nc->nitrate;
-                if (!is_sub && !cell_is_substrate(s, nx, ny)) {
-                    sum_a += nc->water_algae;
-                } else {
-                    sum_a += src->water_algae;
+                /* Symmetric edge conductance: exact Fick's-law mass conservation across water-sand interface */
+                float ed = (is_sub && nb_sub) ? diff_sub
+                         : ((is_sub || nb_sub) ? diff_iface : diff_water);
+                float ed_o2 = (is_sub || nb_sub) ? diff_sub_o2 : diff_water;
+                do2  += (nc->o2      - src->o2)      * (ed_o2 * 0.25f);
+                dnh3 += (nc->ammonia - src->ammonia) * (ed    * 0.25f);
+                dno3 += (nc->nitrate - src->nitrate) * (ed    * 0.25f);
+                if (!is_sub && !nb_sub) {
+                    dalg += (nc->water_algae - src->water_algae) * (diff_water * 0.7f * 0.25f);
                 }
-                nb++;
             }
-            if (nb > 0) {
-                float inv = 1.0f / (float)nb;
-                dst->o2      = clampf(src->o2      + (sum_o2  * inv - src->o2)      * d, 0.05f, 1.4f);
-                dst->ammonia = clampf(src->ammonia + (sum_nh3 * inv - src->ammonia) * d, 0.0f, 1.5f);
-                dst->nitrate = clampf(src->nitrate + (sum_no3 * inv - src->nitrate) * d, 0.0f, 1.5f);
-                if (!is_sub) {
-                    dst->water_algae = clampf(src->water_algae + (sum_a * inv - src->water_algae) * (d * 0.7f), 0.002f, 1.0f);
-                }
+            dst->o2      = clampf(src->o2      + do2,  0.05f, 1.4f);
+            dst->ammonia = clampf(src->ammonia + dnh3, 0.0f, 1.5f);
+            dst->nitrate = clampf(src->nitrate + dno3, 0.0f, 1.5f);
+            if (!is_sub) {
+                dst->water_algae = clampf(src->water_algae + dalg, 0.002f, 1.0f);
             }
 
             if (!is_sub && gy + 1 < s->grid_h) {
@@ -1094,6 +1610,63 @@ static void step_environment(Sim *s, float dt) {
                     s->grid[grid_idx(s, gx, gy + 1)].detritus =
                         clampf(s->grid[grid_idx(s, gx, gy + 1)].detritus + perc, 0.0f, 2.0f);
                 }
+            }
+        }
+    }
+
+    /* Mass-conserving horizontal dispersion of suspended floc & benthic surface detritus:
+     * gentle tank currents & bioturbation spread organic detritus across the floor rather
+     * than trapping it in isolated 1-column spikes beside bare sand deserts. */
+    float floc_spread = clampf((0.10f + 0.05f * s->env_agitation) * dt, 0.0f, 0.22f);
+    float surf_spread = clampf((0.045f + 0.020f * s->env_agitation) * dt, 0.0f, 0.14f);
+    for (int gy = 0; gy < s->grid_h; gy++) {
+        if (cell_is_air(s, gy)) continue;
+        for (int gx = 0; gx + 1 < s->grid_w; gx++) {
+            bool sub_l = cell_is_substrate(s, gx, gy);
+            bool sub_r = cell_is_substrate(s, gx + 1, gy);
+            float k = 0.0f;
+            if (!sub_l && !sub_r) {
+                k = floc_spread;
+            } else if (sub_l && sub_r && gy > 0 &&
+                       !cell_is_substrate(s, gx, gy - 1) && !cell_is_substrate(s, gx + 1, gy - 1)) {
+                k = surf_spread;
+            }
+            if (k > 0.0f) {
+                Cell *cl = &s->grid[grid_idx(s, gx, gy)];
+                Cell *cr = &s->grid[grid_idx(s, gx + 1, gy)];
+                float flux = (cl->detritus - cr->detritus) * k;
+                cl->detritus = clampf(cl->detritus - flux, 0.0f, 2.0f);
+                cr->detritus = clampf(cr->detritus + flux, 0.0f, 2.0f);
+            }
+        }
+    }
+
+    /* Mass-conserving vertical convective overturn in the open water column:
+     * thermal convection, rising bubbles & swimming fauna gently mix dissolved O2/NH3/NO3
+     * vertically regardless of tank height, while stagnant substrate keeps its real redox gradient. */
+    float conv = clampf((0.016f + 0.014f * s->env_heat + 0.010f * s->env_agitation) * dt, 0.0f, 0.18f);
+    for (int gx = 0; gx < s->grid_w; gx++) {
+        float sum_o2 = 0.0f, sum_nh3 = 0.0f, sum_no3 = 0.0f;
+        int n_wat = 0;
+        for (int gy = 0; gy < s->grid_h; gy++) {
+            if (cell_is_air(s, gy) || cell_is_substrate(s, gx, gy)) continue;
+            const Cell *c = &s->grid[grid_idx(s, gx, gy)];
+            sum_o2  += c->o2;
+            sum_nh3 += c->ammonia;
+            sum_no3 += c->nitrate;
+            n_wat++;
+        }
+        if (n_wat > 1) {
+            float inv = 1.0f / (float)n_wat;
+            float mean_o2  = sum_o2  * inv;
+            float mean_nh3 = sum_nh3 * inv;
+            float mean_no3 = sum_no3 * inv;
+            for (int gy = 0; gy < s->grid_h; gy++) {
+                if (cell_is_air(s, gy) || cell_is_substrate(s, gx, gy)) continue;
+                Cell *c = &s->grid[grid_idx(s, gx, gy)];
+                c->o2      = clampf(c->o2      + (mean_o2  - c->o2)      * conv, 0.05f, 1.4f);
+                c->ammonia = clampf(c->ammonia + (mean_nh3 - c->ammonia) * conv, 0.0f, 1.5f);
+                c->nitrate = clampf(c->nitrate + (mean_no3 - c->nitrate) * conv, 0.0f, 1.5f);
             }
         }
     }
@@ -1181,11 +1754,15 @@ static void step_environment(Sim *s, float dt) {
 
 /* --- Sub-step: Diversified plants (sun canopy, mid ribbons, shade understory, moss) + duckweed --- */
 static void step_plants(Sim *s, float dt) {
+    /* Nocturnal dark-phase quiescence: real aquatic plants conserve starch and slow senescence
+     * overnight instead of melting to zero every night, while multi-day winter/shade starvation still thins them. */
+    float diurnal_pace = 0.22f + 0.78f * clampf((s->ambient_light - 0.22f) / 0.14f, 0.0f, 1.0f);
+
     for (int i = 0; i < MAX_PLANTS; i++) {
         Plant *p = &s->plants[i];
         if (!p->active) continue;
 
-        p->age += dt;
+        p->age += dt * diurnal_pace;
         float age_frac = p->age / fmaxf(600.0f, p->max_age);
         /* Senescence begins past 72% of lifespan: vigor declines & leaves yellow */
         float sen_factor = (age_frac > 0.72f)
@@ -1207,9 +1784,10 @@ static void step_plants(Sim *s, float dt) {
         }
         canopy_shade = clampf(canopy_shade, 0.0f, 0.62f);
 
-        float sy = sim_substrate_y_at(s, p->x);
+        float sy = (p->kind == PLANT_MOSS) ? sim_surface_y_at(s, p->x, NULL)
+                                           : sim_substrate_y_at(s, p->x);
         int gx = px_to_gx(s, p->x);
-        int gy_root = px_to_gy(s, sy + 4.0f);
+        int gy_root = px_to_gy(s, sim_substrate_y_at(s, p->x) + 4.0f);
         int gy_mid  = px_to_gy(s, sy - p->height * 0.55f);
         int gy_top  = px_to_gy(s, sy - p->height * 0.90f);
         while (gy_mid > 0 && cell_is_substrate(s, gx, gy_mid)) gy_mid--;
@@ -1223,10 +1801,10 @@ static void step_plants(Sim *s, float dt) {
         float k_light, photo_max, resp_base, resp_h, root_w, nh3_aff, no3_aff;
         float grow_rate, min_h, size_wt, repro_rate, k_n = 0.15f;
         if (p->kind == PLANT_STEM) {
-            /* Sun-loving fast canopy pioneer: shoots in bright summer, genuinely loses vigor in winter nights */
-            k_light = 0.50f; photo_max = 0.0265f; resp_base = 0.0025f; resp_h = 0.0023f;
+            /* Sun-loving fast canopy pioneer: thrives in summer (even on dim screens), yields in winter */
+            k_light = 0.40f; photo_max = 0.0275f; resp_base = 0.0021f; resp_h = 0.0020f;
             root_w = 0.58f; nh3_aff = 0.65f; no3_aff = 0.85f;
-            grow_rate = 0.36f; min_h = 4.5f; size_wt = 0.78f; repro_rate = 0.0058f;
+            grow_rate = 0.38f; min_h = 4.5f; size_wt = 0.78f; repro_rate = 0.0068f;
         } else if (p->kind == PLANT_CRYPT) {
             /* Shade-tolerant understory rosette: thrives beneath canopies, heavy root-feeder */
             k_light = 0.10f; photo_max = 0.0112f; resp_base = 0.0012f; resp_h = 0.0012f;
@@ -1249,9 +1827,9 @@ static void step_plants(Sim *s, float dt) {
         float light = (0.45f * c_mid->light + 0.55f * c_top->light) * (1.0f - canopy_shade);
         float l_curve;
         if (p->kind == PLANT_STEM) {
-            /* Steep sun-plant Hill curve (n=2.0, K=0.50): Val-vs-Rotala crossover at light ~0.44 */
-            float l2 = light * light;
-            l_curve = l2 / (l2 + k_light * k_light);
+            /* Sun-plant Hill curve (n=1.75, K=0.40): Val wins winter/shade, Rotala shines in summer */
+            float lp = powf(fmaxf(0.0f, light), 1.75f);
+            l_curve = lp / (lp + 0.201f); /* 0.40^1.75 = 0.201 */
         } else {
             l_curve = light / (light + k_light);
         }
@@ -1263,10 +1841,13 @@ static void step_plants(Sim *s, float dt) {
 
         float rel_h = p->height / fmaxf(8.0f, p->max_height);
         float photo = photo_max * l_curve * n_factor * sen_factor * dt;
-        float resp  = (resp_base + resp_h * rel_h) * dt;
+        float resp_raw = (resp_base + resp_h * rel_h) * dt;
+        /* Starch-conserving dark-phase respiration: full maintenance in daytime, gentler drawdown at night */
+        float resp  = resp_raw * (0.28f + 0.72f * p->energy) * (0.35f + 0.65f * diurnal_pace);
 
-        /* Pull nitrate & ammonia scaled by physical plant mass (size_wt) */
-        float n_take = photo * 0.56f * size_wt;
+        /* Pull nitrate & ammonia scaled by physical plant mass (size_wt), with mass-balanced
+         * root/leaf exudate recycling so mature canopies don't act as an unphysical N sink */
+        float n_take = photo * 0.24f * size_wt;
         float root_share = n_take * root_w;
         float r_no3 = fminf(c_root->nitrate, root_share * 0.72f);
         c_root->nitrate -= r_no3;
@@ -1282,21 +1863,23 @@ static void step_plants(Sim *s, float dt) {
         float actual_photo = (n_take > 1e-6f) ? photo * (taken / n_take) : 0.0f;
         float flux_photo = actual_photo * size_wt;
         float flux_resp  = resp * size_wt;
-        c_mid->o2  = clampf(c_mid->o2  + flux_photo * 0.55f - flux_resp * 0.95f, 0.05f, 1.4f);
-        c_top->o2  = clampf(c_top->o2  + flux_photo * 0.38f - flux_resp * 0.30f, 0.05f, 1.4f);
+        c_mid->o2  = clampf(c_mid->o2  + flux_photo * 0.55f - flux_resp * 0.62f, 0.05f, 1.4f);
+        c_top->o2  = clampf(c_top->o2  + flux_photo * 0.38f - flux_resp * 0.22f, 0.05f, 1.4f);
         if (root_w > 0.30f) {
             c_root->o2 = clampf(c_root->o2 + flux_photo * 0.22f, 0.05f, 1.4f);
         }
 
         float turnover = size_wt * (0.0015f + 0.0017f * rel_h + (1.0f - sen_factor) * 0.0050f) * dt;
-        c_root->detritus = clampf(c_root->detritus + turnover * 0.85f, 0.0f, 2.0f);
+        float recycle  = (p->height >= p->max_height * 0.92f) ? 0.80f : 0.45f;
+        c_root->detritus = clampf(c_root->detritus + turnover * 0.85f + taken * recycle * 0.70f, 0.0f, 2.0f);
+        c_mid->detritus  = clampf(c_mid->detritus  + taken * recycle * 0.30f, 0.0f, 2.0f);
 
         p->energy = clampf(p->energy + (actual_photo - resp) * 1.4f, 0.0f, 1.0f);
 
         if (age_frac > 0.72f) {
             /* Visible senescence yellowing & gradual stem thinning */
-            p->health = clampf(p->health - 0.008f * (1.2f - sen_factor) * dt, 0.12f, 1.0f);
-            float dieback = (is_under ? 0.035f : 0.08f) * (1.0f - sen_factor) * dt;
+            p->health = clampf(p->health - 0.004f * (1.2f - sen_factor) * diurnal_pace * dt, 0.12f, 1.0f);
+            float dieback = (is_under ? 0.018f : 0.040f) * (1.0f - sen_factor) * diurnal_pace * dt;
             p->height -= dieback;
             c_mid->detritus = clampf(c_mid->detritus + dieback * 0.05f * size_wt, 0.0f, 2.0f);
         } else if (p->energy > 0.50f) {
@@ -1307,9 +1890,10 @@ static void step_plants(Sim *s, float dt) {
             }
             p->health = clampf(p->health + 0.015f * dt, 0.0f, 1.0f);
         } else if (p->energy < 0.28f) {
-            float shed = (0.30f - p->energy) * (is_under ? 0.10f : 0.22f) * dt;
+            /* Gradual multi-hour starvation melt: canopies survive normal nights and thin over winter/shade days */
+            float shed = (0.30f - p->energy) * (is_under ? 0.014f : 0.024f) * diurnal_pace * dt;
             p->height -= shed;
-            p->health = clampf(p->health - 0.014f * dt, 0.10f, 1.0f);
+            p->health = clampf(p->health - 0.005f * diurnal_pace * dt, 0.10f, 1.0f);
             c_mid->detritus = clampf(c_mid->detritus + shed * 0.04f * size_wt, 0.0f, 2.0f);
         }
 
@@ -1328,7 +1912,7 @@ static void step_plants(Sim *s, float dt) {
         if (age_frac < 0.75f && p->energy > 0.80f && p->height > min_repro_h && rng_f(s) < repro_rate * dt) {
             float nx = p->x + rng_range(s, -spread, spread);
             if (nx > 12.0f && nx < (float)s->width - 12.0f) {
-                float min_sep = is_under ? 14.0f : 11.0f;
+                float min_sep = is_under ? 13.0f : 9.5f;
                 bool too_close = false;
                 for (int j = 0; j < MAX_PLANTS; j++) {
                     if (s->plants[j].active &&
@@ -1419,12 +2003,14 @@ static void step_plants(Sim *s, float dt) {
         float no3_avail = 0.55f * c->nitrate + 0.45f * c2->nitrate;
         float eff_n = 1.75f * nh3_avail + 0.95f * no3_avail;
         float n_fac = eff_n / (eff_n + 0.065f);
-        float l_fac = s->ambient_light / (s->ambient_light + 0.20f);
+        float l_fac = s->ambient_light / (s->ambient_light + 0.26f);
         float crowd = 1.0f - clampf(s->surface_shade[gx] * 0.92f, 0.0f, 0.86f);
-        float photo = 0.021f * l_fac * n_fac * crowd * dt;
+        float photo = 0.022f * l_fac * n_fac * crowd * dt;
         float resp  = 0.0025f * dt;
 
-        float take = photo * 0.46f;
+        /* Duckweed acts as an aggressive surface N sponge (competing with upper-water algae)
+         * and pumps assimilated surface nutrients downward as settling root-exudate floc */
+        float take = photo * 0.42f;
         float t_nh3 = fminf(c->ammonia, take * 0.45f);
         c->ammonia -= t_nh3;
         float t_nh3_2 = fminf(c2->ammonia, take * 0.25f);
@@ -1434,19 +2020,22 @@ static void step_plants(Sim *s, float dt) {
         c->nitrate -= t_no3;
         float t_no3_2 = fminf(c2->nitrate, rem_take - t_no3);
         c2->nitrate -= t_no3_2;
-        float actual_p = (take > 1e-6f) ? photo * ((t_nh3 + t_nh3_2 + t_no3 + t_no3_2) / take) : 0.0f;
+        float dw_taken = t_nh3 + t_nh3_2 + t_no3 + t_no3_2;
+        float actual_p = (take > 1e-6f) ? photo * (dw_taken / take) : 0.0f;
 
-        c->detritus = clampf(c->detritus + resp * 0.35f, 0.0f, 2.0f);
+        c->detritus = clampf(c->detritus + resp * 0.35f + dw_taken * 0.55f, 0.0f, 2.0f);
         d->energy = clampf(d->energy + (actual_p - resp) * 1.25f, 0.0f, 1.0f);
+        float target_root = 4.2f + 6.5f * d->energy;
+        d->root_len = clampf(d->root_len + (target_root - d->root_len) * clampf(0.012f * dt, 0.0f, 0.2f), 3.0f, 11.5f);
 
         /* Bud only into open physical water surface (monolayer space check, no artificial cap) */
-        if (d->energy > 0.82f && rng_f(s) < 0.0065f * dt) {
+        if (d->energy > 0.78f && rng_f(s) < 0.0095f * dt) {
             float side = (rng_f(s) < 0.5f) ? -1.0f : 1.0f;
-            float nx = d->x + side * (d->size + rng_range(s, 3.0f, 7.0f));
+            float nx = d->x + side * (d->size + rng_range(s, 2.8f, 6.2f));
             if (nx > 8.0f && nx < (float)s->width - 8.0f) {
                 bool blocked = false;
                 for (int j = 0; j < MAX_DUCKWEED; j++) {
-                    if (s->duckweed[j].active && fabsf(s->duckweed[j].x - nx) < 6.5f) {
+                    if (s->duckweed[j].active && fabsf(s->duckweed[j].x - nx) < 5.8f) {
                         blocked = true;
                         break;
                     }
@@ -1458,7 +2047,7 @@ static void step_plants(Sim *s, float dt) {
                 }
             }
         } else if (d->energy <= 0.03f || d->age >= d->max_age) {
-            c->detritus = clampf(c->detritus + 0.10f, 0.0f, 2.0f);
+            c->detritus = clampf(c->detritus + 0.14f, 0.0f, 2.0f);
             /* Stressed or senescing duckweed sheds starch-dense sinking turions */
             if (d->age > 240.0f && rng_f(s) < 0.65f) {
                 spawn_propagule(s, PROP_TURION, d->x, (float)s->waterline_y + 3.0f,
@@ -1494,6 +2083,15 @@ static void step_worms(Sim *s, float dt) {
         }
         w->x = clampf(w->x + (best_dx + sinf((float)s->sim_time * 0.4f + w->phase) * 0.45f) * dt,
                       8.0f, (float)s->width - 8.0f);
+        /* Steer worms out of solid rock interiors into open sand crevices around boulder bases */
+        for (int r = 0; r < s->num_rocks && r < MAX_ROCKS; r++) {
+            const Rock *rk = &s->rocks[r];
+            if (!rk->active) continue;
+            if (fabsf(w->x - rk->x) < rk->rx * 0.85f && w->y < rk->base_y + rk->ry * 0.35f) {
+                w->x = clampf(w->x + (w->x >= rk->x ? 1.0f : -1.0f) * 3.5f * dt,
+                              8.0f, (float)s->width - 8.0f);
+            }
+        }
         sy = sim_substrate_y_at(s, w->x);
         w->y = clampf(w->y, sy + 2.0f, (float)s->height - 4.0f);
 
@@ -1505,8 +2103,10 @@ static void step_worms(Sim *s, float dt) {
         Cell *c_feed = (c_sub->detritus >= c_top->detritus) ? c_sub : c_top;
         float eat = fminf(c_feed->detritus, (0.020f * (c_feed->detritus / (c_feed->detritus + 0.18f))) * dt);
         c_feed->detritus -= eat;
-        c_top->ammonia = clampf(c_top->ammonia + eat * 0.075f, 0.0f, 1.5f);
-        c_wat->o2      = clampf(c_wat->o2      - eat * 0.045f, 0.05f, 1.4f);
+        /* Mass-balanced detritivore excretion: worms mineralize detritus -> NH3 + soil castings */
+        c_top->ammonia  = clampf(c_top->ammonia  + eat * 0.55f, 0.0f, 1.5f);
+        c_sub->detritus = clampf(c_sub->detritus + eat * 0.30f, 0.0f, 2.0f);
+        c_wat->o2       = clampf(c_wat->o2       - eat * 0.045f, 0.05f, 1.4f);
 
         float met = 0.0038f * dt;
         w->energy = clampf(w->energy + eat * 0.38f - met, 0.0f, 1.0f);
@@ -1575,18 +2175,78 @@ static void step_snails(Sim *s, float dt) {
             }
         }
 
+        /* Check for reachable overhead duckweed rafts with actual root periphyton or senescing tissue */
+        int near_dw_idx = -1;
+        float best_dw_dx = 22.0f;
+        for (int j = 0; j < MAX_DUCKWEED; j++) {
+            const Duckweed *dw = &s->duckweed[j];
+            if (!dw->active) continue;
+            if (dw->root_len <= 4.8f && dw->age <= dw->max_age * 0.72f) continue;
+            float adx = fabsf(dw->x - sn->x);
+            if (adx < best_dw_dx) {
+                best_dw_dx = adx;
+                near_dw_idx = j;
+            }
+        }
+        bool near_surface = (sn->y <= (float)s->waterline_y + 18.0f);
+        bool dw_reachable = (near_dw_idx >= 0 && sn->y <= (float)s->waterline_y + 14.0f);
+
+        /* Check if snail is right on encrusted hardscape aufwuchs or a senescing submerged plant */
+        bool alt_food_here = dw_reachable;
+        if (!alt_food_here) {
+            int wseg = -1;
+            if (sim_point_on_wood(s, sn->x, sn->y, &wseg) && wseg >= 0 && s->wood[wseg].biofilm > 0.12f) {
+                alt_food_here = true;
+            } else {
+                for (int r = 0; r < s->num_rocks && r < MAX_ROCKS; r++) {
+                    const Rock *rk = &s->rocks[r];
+                    if (!rk->active || rk->biofilm <= 0.12f) continue;
+                    float rtop = sim_rock_top_y(rk, sn->x);
+                    if (rtop < 1e5f && sn->y >= rtop - 4.0f && sn->y <= rk->base_y + 2.0f) {
+                        alt_food_here = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!alt_food_here) {
+            for (int p = 0; p < MAX_PLANTS; p++) {
+                const Plant *pl = &s->plants[p];
+                if (!pl->active || pl->height <= 4.5f) continue;
+                if (pl->age <= pl->max_age * 0.75f && pl->health >= 0.30f) continue;
+                if (fabsf(pl->x - sn->x) < 6.5f) {
+                    float psy = (pl->kind == PLANT_MOSS) ? sim_surface_y_at(s, pl->x, NULL)
+                                                         : sim_substrate_y_at(s, pl->x);
+                    if (sn->y >= psy - pl->height - 2.0f && sn->y <= psy) {
+                        alt_food_here = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (!alt_food_here) {
+            float sub_here = sim_substrate_y_at(s, sn->x);
+            if (sn->y >= sub_here - 7.0f) {
+                const Cell *cs_here = &s->grid[grid_idx(s, gx, px_to_gy(s, sub_here + 3.0f))];
+                if (cs_here->detritus > 0.34f || c->detritus > 0.11f) {
+                    alt_food_here = true;
+                }
+            }
+        }
+
         /* Enter estivation (sealed shell) on genuine local famine, OR if even upper water is toxic.
          * In deep bottom pockets of low O2 / high NH3, snails instead climb upward to escape! */
         bool bad_water = (c->ammonia > 0.42f || c->o2 < 0.22f);
-        bool near_surface = (sn->y <= (float)s->waterline_y + 18.0f);
         if (!sn->estivating) {
-            if ((bad_water && near_surface) || (sn->energy < 0.16f && near_bf < 0.035f)) {
+            if ((bad_water && near_surface) || (sn->energy < 0.16f && near_bf < 0.035f && !alt_food_here)) {
                 sn->estivating = true;
                 sn->vx = 0.0f;
                 sn->vy = 0.0f;
             }
         } else {
-            if (c->o2 > 0.30f && c->ammonia < 0.34f && (near_bf > 0.095f || sn->energy > 0.28f)) {
+            if (c->o2 > 0.30f && c->ammonia < 0.34f &&
+                (near_bf > 0.095f || alt_food_here || sn->energy > 0.28f)) {
                 sn->estivating = false;
             }
         }
@@ -1608,22 +2268,85 @@ static void step_snails(Sim *s, float dt) {
         float steer_x = cosf(sn->heading);
         float steer_y = sinf(sn->heading);
 
-        /* Real aquarium snail oxy-/chemotaxis: climb upward out of low-O2 or ammonia-rich bottom water */
+        /* Real aquarium snail oxy-/chemotaxis: climb upward out of low-O2 or ammonia-rich bottom water;
+         * when genuinely hungry on bare glass, adaptively steer toward nearby duckweed roots,
+         * encrusted driftwood/rock aufwuchs, or senescing submerged plant leaves */
         if (c->ammonia > 0.24f || c->o2 < 0.32f) {
             steer_x *= 0.25f;
             steer_y = -2.2f;
         } else {
-            for (int k = 0; k < 5; k++) {
-                float ang = sn->heading + (k - 2) * 0.55f;
-                float sx = sn->x + cosf(ang) * 8.0f;
-                float sy = sn->y + sinf(ang) * 8.0f;
-                if (sx < 1.0f || sx > (float)s->width - 1.0f) continue;
-                if (sy < (float)s->waterline_y + 2.0f || sy > sim_substrate_y_at(s, sx) - 2.0f) continue;
-                float v = s->biofilm[bio_idx(s, px_to_bx(s, sx), px_to_by(s, sy))];
-                if (v > best_val + 0.015f) {
-                    best_val = v;
-                    steer_x = cosf(ang);
-                    steer_y = sinf(ang);
+            bool steered_alt = false;
+            if (sn->energy < 0.45f && near_bf < 0.045f) {
+                float best_d2 = 28.0f * 28.0f;
+                float tx = sn->x, ty = sn->y;
+                if (near_dw_idx >= 0 && sn->y <= (float)s->waterline_y + 30.0f) {
+                    const Duckweed *dw = &s->duckweed[near_dw_idx];
+                    float dx = dw->x - sn->x;
+                    float dy = ((float)s->waterline_y + fminf(dw->root_len * 0.6f, 6.0f)) - sn->y;
+                    float d2 = dx * dx + dy * dy;
+                    if (d2 < best_d2) { best_d2 = d2; tx = dw->x; ty = sn->y + dy; steered_alt = true; }
+                }
+                for (int p = 0; p < MAX_PLANTS; p++) {
+                    const Plant *pl = &s->plants[p];
+                    if (!pl->active || pl->height <= 5.0f) continue;
+                    if (pl->age <= pl->max_age * 0.75f && pl->health >= 0.30f) continue;
+                    float psy = (pl->kind == PLANT_MOSS) ? sim_surface_y_at(s, pl->x, NULL)
+                                                         : sim_substrate_y_at(s, pl->x);
+                    float py = psy - pl->height * 0.5f;
+                    float dx = pl->x - sn->x, dy = py - sn->y;
+                    float d2 = dx * dx + dy * dy;
+                    if (d2 < best_d2) { best_d2 = d2; tx = pl->x; ty = py; steered_alt = true; }
+                }
+                for (int w = 0; w < s->num_wood && w < MAX_WOOD_SEGS; w++) {
+                    const WoodSeg *ws = &s->wood[w];
+                    if (!ws->active || ws->biofilm <= 0.22f) continue;
+                    float wx, wy;
+                    bezier_pt(ws, 0.5f, &wx, &wy);
+                    float dx = wx - sn->x, dy = wy - sn->y;
+                    float d2 = dx * dx + dy * dy;
+                    if (d2 < best_d2) { best_d2 = d2; tx = wx; ty = wy; steered_alt = true; }
+                }
+                for (int r = 0; r < s->num_rocks && r < MAX_ROCKS; r++) {
+                    const Rock *rk = &s->rocks[r];
+                    if (!rk->active || rk->biofilm <= 0.22f) continue;
+                    float ry = rk->base_y - rk->ry * 0.65f;
+                    float dx = rk->x - sn->x, dy = ry - sn->y;
+                    float d2 = dx * dx + dy * dy;
+                    if (d2 < best_d2) { best_d2 = d2; tx = rk->x; ty = ry; steered_alt = true; }
+                }
+                /* Also scavenge nearby rich bottom carrion/detritus hotspots (well above worm/shrimp refuges) */
+                float sub_loc = sim_substrate_y_at(s, sn->x);
+                if (sn->y >= sub_loc - 24.0f) {
+                    const Cell *cs_loc = &s->grid[grid_idx(s, gx, px_to_gy(s, sub_loc + 3.0f))];
+                    const Cell *cw_loc = &s->grid[grid_idx(s, gx, px_to_gy(s, sub_loc - 3.0f))];
+                    if (cs_loc->detritus > 0.38f || cw_loc->detritus > 0.12f) {
+                        float dy = (sub_loc - 2.5f) - sn->y;
+                        float d2 = dy * dy;
+                        if (d2 < best_d2) { best_d2 = d2; tx = sn->x; ty = sub_loc - 2.5f; steered_alt = true; }
+                    }
+                }
+                if (steered_alt) {
+                    float dx = tx - sn->x, dy = ty - sn->y;
+                    float dlen = sqrtf(dx * dx + dy * dy);
+                    if (dlen > 0.5f) {
+                        steer_x = dx / dlen;
+                        steer_y = dy / dlen;
+                    }
+                }
+            }
+            if (!steered_alt) {
+                for (int k = 0; k < 5; k++) {
+                    float ang = sn->heading + (k - 2) * 0.55f;
+                    float sx = sn->x + cosf(ang) * 8.0f;
+                    float sy = sn->y + sinf(ang) * 8.0f;
+                    if (sx < 1.0f || sx > (float)s->width - 1.0f) continue;
+                    if (sy < (float)s->waterline_y + 2.0f || sy > sim_substrate_y_at(s, sx) - 2.0f) continue;
+                    float v = s->biofilm[bio_idx(s, px_to_bx(s, sx), px_to_by(s, sy))];
+                    if (v > best_val + 0.015f) {
+                        best_val = v;
+                        steer_x = cosf(ang);
+                        steer_y = sinf(ang);
+                    }
                 }
             }
         }
@@ -1650,7 +2373,10 @@ static void step_snails(Sim *s, float dt) {
         while (sn->heading > (float)M_PI) sn->heading -= (float)(2.0 * M_PI);
         while (sn->heading < -(float)M_PI) sn->heading += (float)(2.0 * M_PI);
 
-        float speed = (1.3f + 0.8f * sn->energy) * (c->o2 < 0.25f ? 0.5f : 1.0f);
+        /* Crepuscular/nocturnal boldness: snails crawl calmly at midday (0.94x) and livelier at twilight/night (1.08x) */
+        float dim_bold_sn = clampf((0.45f - s->ambient_light) / 0.25f, 0.0f, 1.0f);
+        float speed = (1.3f + 0.8f * sn->energy) * (0.94f + 0.14f * dim_bold_sn)
+                    * (c->o2 < 0.25f ? 0.5f : 1.0f);
         sn->vx = cosf(sn->heading) * speed;
         sn->vy = sinf(sn->heading) * speed;
 
@@ -1663,20 +2389,101 @@ static void step_snails(Sim *s, float dt) {
         if (sn->y < (float)s->waterline_y + 2.0f) { sn->y = (float)s->waterline_y + 2.0f; sn->heading = rng_range(s, 0.45f, 2.65f); }
         if (sn->y > sub_y - 2.0f) { sn->y = sub_y - 2.0f; sn->heading = -rng_range(s, 0.45f, 2.65f); }
 
-        /* Graze biofilm right under foot (clear trail!) */
+        /* Graze biofilm right under foot (clear trail!) + duckweed roots/undersides at waterline */
         bx = px_to_bx(s, sn->x);
         by = px_to_by(s, sn->y);
         float *center_bf = &s->biofilm[bio_idx(s, bx, by)];
         float grazed = fminf(*center_bf, 0.18f * dt);
         *center_bf -= grazed;
 
+        if (sn->y <= (float)s->waterline_y + 13.0f) {
+            for (int j = 0; j < MAX_DUCKWEED; j++) {
+                Duckweed *dw = &s->duckweed[j];
+                if (!dw->active) continue;
+                if (fabsf(dw->x - sn->x) < 6.0f && sn->y <= (float)s->waterline_y + dw->root_len + 3.5f) {
+                    /* Strictly finite, depletable root-periphyton grazing + senescent frond cleanup */
+                    float avail_root = fmaxf(0.0f, dw->root_len - 3.8f);
+                    float take_root = fminf(avail_root, 0.35f * dt);
+                    dw->root_len -= take_root;
+                    grazed += take_root * 0.18f;
+
+                    bool senescing = (dw->age > dw->max_age * 0.72f);
+                    bool crowded = (s->surface_shade[px_to_gx(s, dw->x)] > 0.50f);
+                    if (senescing && dw->energy > 0.0f) {
+                        float take_e = fminf(dw->energy, 0.016f * dt);
+                        dw->energy -= take_e;
+                        grazed += take_e * 3.5f;
+                    } else if (crowded && dw->energy > 0.30f) {
+                        float take_e = fminf(dw->energy - 0.30f, 0.004f * dt);
+                        dw->energy -= take_e;
+                        grazed += take_e * 2.5f;
+                    }
+                    break;
+                }
+            }
+        }
+
+        /* Rasp finite aufwuchs biofilm off driftwood limbs & river boulders when passing across hardscape */
+        int wseg = -1;
+        if (sim_point_on_wood(s, sn->x, sn->y, &wseg) && wseg >= 0) {
+            float avail_hb = fmaxf(0.0f, s->wood[wseg].biofilm - 0.04f);
+            float htake = fminf(avail_hb, 0.065f * dt);
+            s->wood[wseg].biofilm -= htake;
+            grazed += htake * 1.4f;
+        } else {
+            for (int r = 0; r < s->num_rocks && r < MAX_ROCKS; r++) {
+                Rock *rk = &s->rocks[r];
+                if (!rk->active) continue;
+                float rtop = sim_rock_top_y(rk, sn->x);
+                if (rtop < 1e5f && sn->y >= rtop - 4.0f && sn->y <= rk->base_y + 2.0f) {
+                    float avail_hb = fmaxf(0.0f, rk->biofilm - 0.04f);
+                    float htake = fminf(avail_hb, 0.065f * dt);
+                    rk->biofilm -= htake;
+                    grazed += htake * 1.4f;
+                    break;
+                }
+            }
+        }
+
+        /* Nibble yellowing/senescing submerged plant foliage (finite height removal -> faster turnover) */
+        for (int p = 0; p < MAX_PLANTS; p++) {
+            Plant *pl = &s->plants[p];
+            if (!pl->active || pl->height <= 4.5f) continue;
+            if (pl->age <= pl->max_age * 0.75f && pl->health >= 0.30f) continue;
+            if (fabsf(pl->x - sn->x) < 6.5f) {
+                float psy = (pl->kind == PLANT_MOSS) ? sim_surface_y_at(s, pl->x, NULL)
+                                                     : sim_substrate_y_at(s, pl->x);
+                if (sn->y >= psy - pl->height - 2.0f && sn->y <= psy) {
+                    float nibble_px = fminf(pl->height - 4.0f, 0.18f * dt);
+                    pl->height -= nibble_px;
+                    grazed += nibble_px * 0.40f;
+                    break;
+                }
+            }
+        }
+
+        /* Scavenge rich bottom detritus / fresh carrion hotspots along the sand line,
+         * strictly above worm (0.18), shrimp (0.22), and baseline water-floc (0.11) niches,
+         * with mass-conserving nitrogen/detritus recycling */
+        float scav = 0.0f;
+        if (sn->y >= sub_y - 7.0f) {
+            Cell *c_sub_sn = &s->grid[grid_idx(s, px_to_gx(s, sn->x), px_to_gy(s, sub_y + 3.0f))];
+            float avail_sd = fmaxf(0.0f, c_sub_sn->detritus - 0.34f);
+            float dtake = fminf(avail_sd, 0.012f * dt);
+            c_sub_sn->detritus -= dtake;
+            float avail_wd = fmaxf(0.0f, c->detritus - 0.11f);
+            float wdtake = fminf(avail_wd, 0.012f * dt);
+            c->detritus -= wdtake;
+            scav = dtake + wdtake;
+        }
+
         sn->size = clampf(sn->size + (0.00045f + 0.00065f * sn->energy) * dt, 0.50f, 1.32f);
         float nh3_stress = (c->ammonia > 0.35f) ? (c->ammonia - 0.35f) * 0.012f : 0.0f;
         float met = (0.0052f + (c->o2 < 0.22f ? 0.003f : 0.0f) + nh3_stress) * dt;
-        sn->energy = clampf(sn->energy + grazed * 0.135f - met, 0.0f, 1.0f);
+        sn->energy = clampf(sn->energy + grazed * 0.135f + scav * 0.42f - met, 0.0f, 1.0f);
         c->o2       = clampf(c->o2       - met * 0.25f, 0.05f, 1.4f);
-        c->ammonia  = clampf(c->ammonia  + grazed * 0.08f, 0.0f, 1.5f);
-        c->detritus = clampf(c->detritus + grazed * 0.20f, 0.0f, 2.0f);
+        c->ammonia  = clampf(c->ammonia  + grazed * 0.08f + scav * 0.40f, 0.0f, 1.5f);
+        c->detritus = clampf(c->detritus + grazed * 0.20f + scav * 0.48f, 0.0f, 2.0f);
 
         sn->egg_timer -= dt;
         if (sn->energy > 0.86f && sn->size > 0.96f && sn->egg_timer <= 0.0f && c->ammonia < 0.32f) {
@@ -1707,11 +2514,12 @@ static void step_shrimp(Sim *s, float dt) {
         Cell *c = &s->grid[grid_idx(s, gx, gy)];
         Cell *c_sub = &s->grid[grid_idx(s, gx, gy_sub)];
 
-        /* Behavioral refuge: shelter in cover during lean spells; climb into clean canopy if bottom water sours */
-        bool toxic_bottom = (c->ammonia > 0.26f || c->o2 < 0.26f);
+        /* Behavioral refuge: shelter in cover during lean spells; climb out only on severe bottom toxicity */
+        bool toxic_bottom = (c->ammonia > 0.38f || c->o2 < 0.18f);
         if (!sh->hiding) {
-            bool lean_floor = (sh->energy < 0.24f && c->detritus < 0.05f && c_sub->detritus < 0.24f);
-            bool severe_mid = (sh->y < sy - 18.0f && (c->ammonia > 0.36f || c->o2 < 0.20f));
+            bool lean_floor = (sh->energy < 0.22f && c->detritus < 0.065f && c_sub->detritus < 0.26f)
+                           || (sh->energy < 0.14f);
+            bool severe_mid = (sh->y < sy - 18.0f && (c->ammonia > 0.42f || c->o2 < 0.18f));
             if (lean_floor || severe_mid) {
                 sh->hiding = true;
                 sh->swimming = false;
@@ -1719,20 +2527,27 @@ static void step_shrimp(Sim *s, float dt) {
                 sh->vy = 0.0f;
             }
         } else {
-            bool food_back = (c_sub->detritus > 0.27f || c->detritus > 0.07f || sh->energy > 0.38f);
+            bool food_back = (c_sub->detritus > 0.29f || c->detritus > 0.085f || sh->energy > 0.36f);
             if (!toxic_bottom && food_back) {
                 sh->hiding = false;
             }
         }
 
         if (sh->hiding) {
-            sh->age += dt * 0.30f;
+            sh->age += dt * 0.18f;
             sh->anim_phase += dt * 1.2f;
+            /* Drift gently toward nearest driftwood arch / boulder shelter when seeking cover */
+            if (!toxic_bottom && s->num_wood > 0) {
+                float shelter_x = 0.5f * (s->wood[0].x0 + s->wood[0].x1);
+                if (fabsf(shelter_x - sh->x) < 42.0f) {
+                    sh->x += clampf((shelter_x - sh->x) * 0.25f, -1.6f, 1.6f) * dt;
+                }
+            }
             /* Escape upward into clean mid-water foliage if bottom water is toxic; otherwise rest near moss/sand */
             float target_y = toxic_bottom ? fmaxf((float)s->waterline_y + 16.0f, sy - 38.0f) : (sy - 3.0f);
             sh->y += (target_y - sh->y) * clampf(1.8f * dt, 0.0f, 1.0f);
             float nh3_stress = (c->ammonia > 0.32f) ? (c->ammonia - 0.32f) * 0.006f : 0.0f;
-            float met = (0.00045f + (c->o2 < 0.24f ? 0.002f : 0.0f) + nh3_stress) * dt;
+            float met = (0.000045f + (c->o2 < 0.24f ? 0.002f : 0.0f) + nh3_stress) * dt;
             /* Light surface floc/biofilm nibble while sheltered, respecting worm soil refuge (>0.20) */
             if (!toxic_bottom) {
                 float avail_hide = fmaxf(0.0f, c_sub->detritus - 0.20f);
@@ -1740,7 +2555,10 @@ static void step_shrimp(Sim *s, float dt) {
                 c_sub->detritus -= nibble;
                 float w_nib = fminf(c->detritus, 0.0035f * dt);
                 c->detritus -= w_nib;
-                sh->energy = clampf(sh->energy + (nibble + w_nib) * 0.52f - met, 0.0f, 1.0f);
+                float *hbf = &s->biofilm[bio_idx(s, px_to_bx(s, sh->x), px_to_by(s, sh->y))];
+                float b_nib = fminf(*hbf, 0.0014f * dt);
+                *hbf -= b_nib;
+                sh->energy = clampf(sh->energy + (nibble + w_nib + b_nib * 0.55f) * 0.52f - met, 0.0f, 1.0f);
                 /* Berried females still gently fan and hatch eggs while sheltered in clean cover */
                 if (sh->berried_timer > 0.0f) {
                     sh->berried_timer -= dt * 0.5f;
@@ -1766,24 +2584,30 @@ static void step_shrimp(Sim *s, float dt) {
         sh->anim_phase += dt * (sh->swimming ? 12.0f : 4.5f);
         sh->state_timer -= dt;
 
-        /* Active avoidance: swim upward out of ammonia-rich or hypoxic bottom pockets */
-        if (toxic_bottom && sh->y > sy - 22.0f) {
+        /* Active avoidance: swim upward out of severely toxic/anoxic bottom pockets */
+        if (toxic_bottom && sh->y > sy - 12.0f) {
             sh->swimming = true;
-            sh->state_timer = fmaxf(sh->state_timer, 1.5f);
-            sh->vy = -8.5f;
+            sh->state_timer = fmaxf(sh->state_timer, 1.0f);
+            sh->vy = -5.5f;
         }
 
         if (sh->state_timer <= 0.0f) {
+            /* Crepuscular/nocturnal boldness: dwarf shrimp walk & forage more actively in dim
+             * twilight/night (more bottom-foraging time, brisker stride) vs. daytime swims/perching */
+            float dim_bold = clampf((0.45f - s->ambient_light) / 0.25f, 0.0f, 1.0f);
             sh->swimming = !sh->swimming;
             if (sh->swimming) {
-                sh->state_timer = rng_range(s, 1.8f, 5.0f);
+                sh->state_timer = rng_range(s, 1.8f, 5.0f) * (1.06f - 0.14f * dim_bold);
                 sh->vx = rng_range(s, -15.0f, 15.0f);
                 if (fabsf(sh->vx) < 5.0f) sh->vx = (sh->facing >= 0) ? 9.0f : -9.0f;
-                sh->vy = rng_range(s, -8.0f, 5.0f);
+                /* Well-fed shrimp occasionally swim upward to explore overhead duckweed roots */
+                bool seek_surface = (sh->energy > 0.62f && s->stats.duckweed > 4 && rng_f(s) < 0.16f);
+                sh->vy = seek_surface ? rng_range(s, -14.0f, -8.0f) : rng_range(s, -8.0f, 5.0f);
                 sh->facing = (sh->vx >= 0.0f) ? 1 : -1;
             } else {
-                sh->state_timer = rng_range(s, 3.5f, 11.0f) * (1.0f - 0.30f * s->env_agitation);
-                sh->vx = rng_range(s, -2.5f, 2.5f);
+                sh->state_timer = rng_range(s, 3.5f, 11.0f) * (1.0f - 0.30f * s->env_agitation)
+                                * (0.92f + 0.18f * dim_bold);
+                sh->vx = rng_range(s, -2.5f, 2.5f) * (0.90f + 0.25f * dim_bold);
                 sh->vy = 0.0f;
                 if (fabsf(sh->vx) > 0.3f) sh->facing = (sh->vx >= 0.0f) ? 1 : -1;
             }
@@ -1793,29 +2617,61 @@ static void step_shrimp(Sim *s, float dt) {
             sh->vy += sinf(sh->anim_phase * 0.5f) * 3.0f * dt;
             sh->x += sh->vx * dt;
             sh->y += sh->vy * dt;
-        } else {
-            sh->x += sh->vx * dt;
-            float target_y = sy - 2.5f;
-            if (sh->energy > 0.45f) {
-                for (int p = 0; p < MAX_PLANTS; p++) {
-                    if (!s->plants[p].active) continue;
-                    if (fabsf(s->plants[p].x - sh->x) < 5.0f) {
-                        float py_top = sy - s->plants[p].height * 0.8f;
-                        if (sh->y >= py_top && sh->y <= sy - 4.0f) {
-                            target_y = sh->y;
-                            sh->vx *= 0.5f;
-                            break;
-                        }
+            /* Swimming shrimp brushing lush duckweed roots can cling upside-down to forage when well-fed */
+            if (sh->energy > 0.55f && sh->y < (float)s->waterline_y + 18.0f && rng_f(s) < 0.75f * dt) {
+                for (int j = 0; j < MAX_DUCKWEED; j++) {
+                    const Duckweed *dw = &s->duckweed[j];
+                    if (dw->active && dw->root_len > 4.6f && fabsf(dw->x - sh->x) < 7.5f &&
+                        sh->y <= (float)s->waterline_y + dw->root_len + 6.0f) {
+                        sh->swimming = false;
+                        sh->state_timer = rng_range(s, 4.0f, 9.0f);
+                        sh->vx = dw->vx;
+                        sh->vy = 0.0f;
+                        break;
                     }
                 }
             }
-            sh->y += (target_y - sh->y) * clampf(2.2f * dt, 0.0f, 1.0f);
+        } else {
+            bool on_duckweed = false;
+            if (sh->energy > 0.48f && sh->y < (float)s->waterline_y + 18.0f) {
+                for (int j = 0; j < MAX_DUCKWEED; j++) {
+                    const Duckweed *dw = &s->duckweed[j];
+                    if (dw->active && dw->root_len > 4.1f && fabsf(dw->x - sh->x) < 7.0f) {
+                        on_duckweed = true;
+                        sh->x += (dw->vx + (dw->x - sh->x) * 0.6f) * dt;
+                        float root_y = (float)s->waterline_y + clampf(dw->root_len * 0.72f, 4.5f, 10.0f);
+                        sh->y += (root_y - sh->y) * clampf(3.0f * dt, 0.0f, 1.0f);
+                        break;
+                    }
+                }
+            }
+            if (!on_duckweed) {
+                sh->x += sh->vx * dt;
+                bool on_hard = false;
+                float surf_y = sim_surface_y_at(s, sh->x, &on_hard);
+                /* Well-fed shrimp perch on driftwood & river boulders; hungry ones return to sand floor */
+                float target_y = ((on_hard && sh->energy > 0.42f) ? surf_y : sy) - 2.2f;
+                if (sh->energy > 0.45f) {
+                    for (int p = 0; p < MAX_PLANTS; p++) {
+                        if (!s->plants[p].active) continue;
+                        if (fabsf(s->plants[p].x - sh->x) < 5.0f) {
+                            float py_top = sy - s->plants[p].height * 0.8f;
+                            if (sh->y >= py_top && sh->y <= sy - 4.0f) {
+                                target_y = sh->y;
+                                sh->vx *= 0.5f;
+                                break;
+                            }
+                        }
+                    }
+                }
+                sh->y += (target_y - sh->y) * clampf(2.2f * dt, 0.0f, 1.0f);
+            }
         }
 
         sy = sim_substrate_y_at(s, sh->x);
         if (sh->x < 8.0f) { sh->x = 8.0f; sh->vx = fabsf(sh->vx); sh->facing = 1; }
         if (sh->x > (float)s->width - 8.0f) { sh->x = (float)s->width - 8.0f; sh->vx = -fabsf(sh->vx); sh->facing = -1; }
-        if (sh->y < (float)s->waterline_y + 8.0f) { sh->y = (float)s->waterline_y + 8.0f; sh->vy = fabsf(sh->vy); }
+        if (sh->y < (float)s->waterline_y + 4.5f) { sh->y = (float)s->waterline_y + 4.5f; sh->vy = fabsf(sh->vy); }
         if (sh->y > sy - 2.0f) { sh->y = sy - 2.0f; sh->vy = -fabsf(sh->vy) * 0.5f; }
 
         gx = px_to_gx(s, sh->x);
@@ -1856,14 +2712,57 @@ static void step_shrimp(Sim *s, float dt) {
                 c_sub->detritus -= d2;
                 food += d2;
             } else {
-                /* Perched on plant foliage: graze only excess settled microalgae above microfauna refuge */
-                for (int p = 0; p < MAX_PLANTS; p++) {
-                    if (!s->plants[p].active) continue;
-                    if (fabsf(s->plants[p].x - sh->x) < 7.0f) {
-                        float avail_a = fmaxf(0.0f, c->water_algae - 0.012f);
-                        float atake = fminf(avail_a, 0.0065f * crowd_eff * dt);
-                        c->water_algae -= atake;
-                        food += atake * 0.75f;
+                /* Perched on duckweed roots or plant foliage: graze root aufwuchs & settled microalgae */
+                bool grazed_dw = false;
+                if (sh->y < (float)s->waterline_y + 16.0f) {
+                    for (int j = 0; j < MAX_DUCKWEED; j++) {
+                        Duckweed *dw = &s->duckweed[j];
+                        if (dw->active && fabsf(dw->x - sh->x) < 7.5f) {
+                            /* Finite depletable root-periphyton & senescing frond grazing */
+                            float avail_root = fmaxf(0.0f, dw->root_len - 3.8f);
+                            float take_root = fminf(avail_root, 0.14f * crowd_eff * dt);
+                            dw->root_len -= take_root;
+                            food += take_root * 0.045f;
+                            if (dw->age > dw->max_age * 0.72f && dw->energy > 0.0f) {
+                                float take_e = fminf(dw->energy, 0.008f * crowd_eff * dt);
+                                dw->energy -= take_e;
+                                food += take_e * 0.35f;
+                            }
+                            float avail_a = fmaxf(0.0f, c->water_algae - 0.012f);
+                            float atake = fminf(avail_a, 0.0050f * crowd_eff * dt);
+                            c->water_algae -= atake;
+                            food += atake * 0.75f;
+                            grazed_dw = true;
+                            break;
+                        }
+                    }
+                }
+                if (!grazed_dw) {
+                    for (int p = 0; p < MAX_PLANTS; p++) {
+                        if (!s->plants[p].active) continue;
+                        if (fabsf(s->plants[p].x - sh->x) < 7.0f) {
+                            float avail_a = fmaxf(0.0f, c->water_algae - 0.012f);
+                            float atake = fminf(avail_a, 0.0065f * crowd_eff * dt);
+                            c->water_algae -= atake;
+                            food += atake * 0.75f;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            /* Nibble senescing/decaying submerged plant foliage (finite height removal) */
+            for (int p = 0; p < MAX_PLANTS; p++) {
+                Plant *pl = &s->plants[p];
+                if (!pl->active || pl->height <= 4.5f) continue;
+                if (pl->age <= pl->max_age * 0.75f && pl->health >= 0.30f) continue;
+                if (fabsf(pl->x - sh->x) < 7.5f) {
+                    float psy = (pl->kind == PLANT_MOSS) ? sim_surface_y_at(s, pl->x, NULL)
+                                                         : sim_substrate_y_at(s, pl->x);
+                    if (sh->y >= psy - pl->height - 3.0f && sh->y <= psy) {
+                        float nibble_px = fminf(pl->height - 4.0f, 0.12f * crowd_eff * dt);
+                        pl->height -= nibble_px;
+                        food += nibble_px * 0.036f;
                         break;
                     }
                 }
@@ -1873,15 +2772,35 @@ static void step_shrimp(Sim *s, float dt) {
             float btake = fminf(*bf, 0.0095f * crowd_eff * dt);
             *bf -= btake;
             food += btake * 0.55f;
+
+            /* Graze driftwood & river-rock aufwuchs biofilm gently (supplement, not overshoot subsidy) */
+            int wseg = -1;
+            if (sim_point_on_wood(s, sh->x, sh->y + 3.5f, &wseg) && wseg >= 0) {
+                float wtake = fminf(s->wood[wseg].biofilm, 0.0055f * crowd_eff * dt);
+                s->wood[wseg].biofilm = clampf(s->wood[wseg].biofilm - wtake * 0.35f, 0.0f, 1.0f);
+                food += wtake * 0.50f;
+            } else {
+                for (int r = 0; r < s->num_rocks && r < MAX_ROCKS; r++) {
+                    Rock *rk = &s->rocks[r];
+                    if (!rk->active) continue;
+                    float rtop = sim_rock_top_y(rk, sh->x);
+                    if (rtop < 1e5f && fabsf(sh->y - rtop) < 6.5f) {
+                        float rtake = fminf(rk->biofilm, 0.0045f * crowd_eff * dt);
+                        rk->biofilm = clampf(rk->biofilm - rtake * 0.35f, 0.0f, 1.0f);
+                        food += rtake * 0.45f;
+                        break;
+                    }
+                }
+            }
         }
 
-        float nh3_stress = (c->ammonia > 0.34f) ? (c->ammonia - 0.34f) * 0.012f : 0.0f;
+        float nh3_stress = (c->ammonia > 0.36f) ? (c->ammonia - 0.36f) * 0.008f : 0.0f;
         float met = (0.0023f + (sh->swimming ? 0.0007f : 0.0f)
                    + (c->o2 < 0.20f ? 0.005f : 0.0f) + nh3_stress) * dt;
         sh->energy = clampf(sh->energy + food * 0.54f - met, 0.0f, 1.0f);
         c->o2       = clampf(c->o2       - met * 0.35f, 0.05f, 1.4f);
-        c->ammonia  = clampf(c->ammonia  + food * 0.055f, 0.0f, 1.5f);
-        c->detritus = clampf(c->detritus + food * 0.14f, 0.0f, 2.0f);
+        c->ammonia  = clampf(c->ammonia  + food * 0.42f, 0.0f, 1.5f);
+        c->detritus = clampf(c->detritus + food * 0.42f, 0.0f, 2.0f);
 
         /* Berried egg carriage: mature shrimp carry visible eggs before releasing shrimplets */
         if (sh->berried_timer > 0.0f) {
@@ -1914,6 +2833,142 @@ static void step_shrimp(Sim *s, float dt) {
     }
 }
 
+/* --- Sub-step: Fingernail clams (Sphaeriidae — pelagic->benthic filter-feeding bridge) --- */
+static void step_clams(Sim *s, float dt) {
+    for (int i = 0; i < MAX_CLAMS; i++) {
+        Clam *cl = &s->clams[i];
+        if (!cl->active) continue;
+
+        float sy = sim_substrate_y_at(s, cl->x);
+        int gx = px_to_gx(s, cl->x);
+        int gy_w1 = px_to_gy(s, sy - 4.0f);
+        while (gy_w1 > 0 && cell_is_substrate(s, gx, gy_w1)) gy_w1--;
+        int gy_w2 = (gy_w1 > 0 && !cell_is_air(s, gy_w1 - 1)) ? (gy_w1 - 1) : gy_w1;
+        int gy_sub = px_to_gy(s, sy + 3.0f);
+
+        Cell *c_w1  = &s->grid[grid_idx(s, gx, gy_w1)];
+        Cell *c_w2  = &s->grid[grid_idx(s, gx, gy_w2)];
+        Cell *c_sub = &s->grid[grid_idx(s, gx, gy_sub)];
+
+        float avail_a1 = fmaxf(0.0f, c_w1->water_algae - 0.006f);
+        float avail_a2 = fmaxf(0.0f, c_w2->water_algae - 0.006f);
+        float avail_a  = 0.55f * avail_a1 + 0.45f * avail_a2;
+
+        /* Shell closure (dormancy) during toxic bottom water or clear low-algae spells */
+        bool bad_water = (c_w1->ammonia > 0.36f || c_w1->o2 < 0.20f);
+        if (!cl->closed) {
+            bool lean_water = (cl->energy < 0.28f && avail_a < 0.010f && c_w1->detritus < 0.048f)
+                           || (cl->energy < 0.16f);
+            if (bad_water || lean_water) {
+                cl->closed = true;
+            }
+        } else {
+            bool ok_water = (c_w1->o2 > 0.28f && c_w1->ammonia < 0.30f);
+            bool seston_back = (avail_a > 0.014f || c_w1->detritus > 0.056f || cl->energy > 0.44f);
+            if (ok_water && seston_back) {
+                cl->closed = false;
+            }
+        }
+
+        /* Smoothly retract/extend twin siphons & adjust burial depth */
+        float target_siphon = cl->closed ? 0.0f : clampf(0.45f + 0.55f * cl->energy, 0.35f, 1.0f);
+        cl->siphon += (target_siphon - cl->siphon) * clampf(0.9f * dt, 0.0f, 1.0f);
+        float target_y = sy + (cl->closed ? 2.2f : 1.5f);
+        cl->y += (target_y - cl->y) * clampf(1.2f * dt, 0.0f, 1.0f);
+
+        if (cl->closed) {
+            /* Real clamped-shut bivalves enter deep metabolic torpor, surviving long clear nights */
+            cl->age += dt * 0.05f;
+            float met = 0.000004f * dt;
+            cl->energy = clampf(cl->energy - met, 0.0f, 1.0f);
+            c_w1->o2 = clampf(c_w1->o2 - met * 0.20f, 0.05f, 1.4f);
+            if (cl->energy <= 0.01f || cl->age >= cl->max_age) {
+                c_sub->detritus = clampf(c_sub->detritus + 0.14f, 0.0f, 2.0f);
+                cl->active = false;
+            }
+            continue;
+        }
+
+        cl->age += dt;
+        cl->size = clampf(cl->size + (0.00008f + 0.00014f * cl->energy) * dt, 0.55f, 1.15f);
+
+        /* Occasional slow muscular foot crawl out of crowded beds or rock edges */
+        cl->move_timer -= dt;
+        if (cl->move_timer <= 0.0f) {
+            cl->move_timer = rng_range(s, 35.0f, 110.0f);
+            float step_dx = rng_range(s, -6.0f, 6.0f);
+            for (int j = 0; j < MAX_CLAMS; j++) {
+                if (j == i || !s->clams[j].active) continue;
+                float dx = cl->x - s->clams[j].x;
+                if (fabsf(dx) < 14.0f) {
+                    step_dx += (dx >= 0.0f ? 4.0f : -4.0f);
+                }
+            }
+            float nx = clampf(cl->x + step_dx, 12.0f, (float)s->width - 12.0f);
+            if (!sim_rock_blocks_root(s, nx)) {
+                cl->x = nx;
+                sy = sim_substrate_y_at(s, cl->x);
+                cl->y = sy + 1.5f;
+            }
+        }
+
+        /* Local filtration-plume overlap interference (dense beds naturally self-limit) */
+        int near_clams = 0;
+        for (int j = 0; j < MAX_CLAMS; j++) {
+            if (j == i || !s->clams[j].active || s->clams[j].closed) continue;
+            if (fabsf(cl->x - s->clams[j].x) < 28.0f) near_clams++;
+        }
+        float crowd_eff = 1.0f / (1.0f + 0.35f * (float)near_clams);
+
+        /* Filter suspended phytoplankton (primary niche) & excess water floc strictly above 0.032 */
+        float take_a1 = fminf(avail_a1, (0.085f * cl->size * crowd_eff * avail_a1) * dt);
+        float take_a2 = fminf(avail_a2, (0.065f * cl->size * crowd_eff * avail_a2) * dt);
+        c_w1->water_algae -= take_a1;
+        c_w2->water_algae -= take_a2;
+        float take_a = take_a1 + take_a2;
+
+        float avail_d = fmaxf(0.0f, c_w1->detritus - 0.022f);
+        float take_d = fminf(avail_d,
+                             (0.0065f * cl->size * crowd_eff * (avail_d / (avail_d + 0.06f))) * dt);
+        c_w1->detritus -= take_d;
+
+        float food = take_a + take_d;
+        /* Pelagic->benthic biodeposition (pseudofeces) feeds worms & shrimp on the sand floor */
+        c_sub->detritus = clampf(c_sub->detritus + take_a * 0.55f + take_d * 0.45f, 0.0f, 2.0f);
+
+        float nh3_stress = (c_w1->ammonia > 0.32f) ? (c_w1->ammonia - 0.32f) * 0.008f : 0.0f;
+        float met = (0.00080f + (c_w1->o2 < 0.22f ? 0.003f : 0.0f) + nh3_stress) * dt;
+        cl->energy = clampf(cl->energy + take_a * 0.72f + take_d * 0.42f - met, 0.0f, 1.0f);
+        c_w1->o2      = clampf(c_w1->o2      - met * 0.25f, 0.05f, 1.4f);
+        c_w1->ammonia = clampf(c_w1->ammonia + food * 0.35f, 0.0f, 1.5f);
+
+        /* Live-bearing gill brooding (Sphaeriidae): slow K-selected release of shelled juveniles */
+        if (cl->brood_timer > 0.0f) {
+            cl->brood_timer -= dt;
+            if (cl->brood_timer <= 0.0f) {
+                cl->brood_timer = 0.0f;
+                if (c_w1->o2 > 0.26f && c_w1->ammonia < 0.30f) {
+                    float dir = (rng_f(s) < 0.5f) ? -1.0f : 1.0f;
+                    spawn_clam(s, cl->x + dir * rng_range(s, 8.0f, 22.0f), 0.56f, 0.58f, 0.0f);
+                }
+            }
+        } else if (cl->energy > 0.86f && cl->size > 0.84f && c_w1->o2 > 0.30f &&
+                   c_w1->ammonia < 0.26f && rng_f(s) < 0.00045f * dt) {
+            cl->brood_timer = rng_range(s, 550.0f, 900.0f);
+            cl->energy -= 0.36f;
+        }
+
+        if (cl->energy <= 0.02f || cl->age >= cl->max_age) {
+            if (cl->age >= cl->max_age && cl->brood_timer > 0.0f && cl->brood_timer < 240.0f &&
+                c_w1->o2 > 0.26f && c_w1->ammonia < 0.30f) {
+                spawn_clam(s, cl->x + rng_range(s, -12.0f, 12.0f), 0.56f, 0.55f, 0.0f);
+            }
+            c_sub->detritus = clampf(c_sub->detritus + 0.16f, 0.0f, 2.0f);
+            cl->active = false;
+        }
+    }
+}
+
 /* --- Sub-step: Microfauna (ostracods & copepods — purely algae & predator regulated) --- */
 static void step_microfauna(Sim *s, float dt) {
     for (int i = 0; i < MAX_MICROFAUNA; i++) {
@@ -1923,14 +2978,20 @@ static void step_microfauna(Sim *s, float dt) {
         m->age += dt;
         m->hop_timer -= dt;
         if (m->hop_timer <= 0.0f) {
+            /* Positive daytime phototaxis: microfauna rise gently toward sunlit upper-water algae
+             * during the day and hop more calmly/deeper in dark nighttime hours */
+            float day_photo = clampf((s->ambient_light - 0.30f) / 0.35f, 0.0f, 1.0f);
+            float night_calm = 1.0f + 0.35f * (1.0f - day_photo);
+            float up_bias = (day_photo > 0.05f && m->y > (float)s->waterline_y + 22.0f)
+                ? (-2.8f * day_photo) : (0.6f * (1.0f - day_photo));
             if (m->kind == MICRO_COPEPOD) {
                 m->vx = rng_range(s, -16.0f, 16.0f);
-                m->vy = rng_range(s, -11.0f, 9.0f);
-                m->hop_timer = rng_range(s, 0.35f, 1.4f);
+                m->vy = rng_range(s, -11.0f, 9.0f) + up_bias * 1.2f;
+                m->hop_timer = rng_range(s, 0.35f, 1.4f) * night_calm;
             } else {
                 m->vx = rng_range(s, -8.0f, 8.0f);
-                m->vy = rng_range(s, -5.0f, 5.0f);
-                m->hop_timer = rng_range(s, 0.8f, 2.5f);
+                m->vy = rng_range(s, -5.0f, 5.0f) + up_bias * 0.7f;
+                m->hop_timer = rng_range(s, 0.8f, 2.5f) * night_calm;
             }
         }
 
@@ -1963,8 +3024,8 @@ static void step_microfauna(Sim *s, float dt) {
         float met = (0.0024f + (c->o2 < 0.22f ? 0.005f : 0.0f)) * dt;
         m->energy = clampf(m->energy + food * 1.65f - met, 0.0f, 1.0f);
         c->o2       = clampf(c->o2       - met * 0.12f, 0.05f, 1.4f);
-        c->ammonia  = clampf(c->ammonia  + food * 0.16f, 0.0f, 1.5f);
-        c->detritus = clampf(c->detritus + food * 0.20f, 0.0f, 2.0f);
+        c->ammonia  = clampf(c->ammonia  + food * 0.40f, 0.0f, 1.5f);
+        c->detritus = clampf(c->detritus + food * 0.45f, 0.0f, 2.0f);
 
         if (m->energy > 0.80f && rng_f(s) < 0.014f * dt) {
             if (spawn_micro(s, m->x + rng_range(s, -4.0f, 4.0f), m->y + rng_range(s, -4.0f, 4.0f), 0.46f, 0.0f) >= 0) {
@@ -2001,6 +3062,18 @@ static void step_hydra(Sim *s, float dt) {
             float sway = sinf((float)s->sim_time * 0.9f + p->phase) * (2.5f * h->plant_frac);
             h->x = p->x + sway;
             h->y = sy - p->height * h->plant_frac;
+        } else if (h->plant_idx <= -2) {
+            /* Hanging downward from a drifting duckweed frond's dangling roots! */
+            int di = -(h->plant_idx + 2);
+            if (di >= 0 && di < MAX_DUCKWEED && s->duckweed[di].active) {
+                const Duckweed *dw = &s->duckweed[di];
+                float sway = sinf((float)s->sim_time * 1.1f + dw->phase) * 1.2f;
+                h->x = dw->x + sway;
+                h->y = (float)s->waterline_y + dw->root_len * clampf(h->plant_frac, 0.35f, 0.90f);
+                h->angle = (float)(M_PI * 0.5) + 0.25f * sinf(h->phase);
+            } else {
+                h->plant_idx = -1;
+            }
         } else {
             h->plant_idx = -1;
         }
@@ -2040,9 +3113,32 @@ static void step_hydra(Sim *s, float dt) {
         c->ammonia = clampf(c->ammonia + met * 0.18f, 0.0f, 1.5f);
 
         if (h->energy > 0.86f && rng_f(s) < 0.0038f * dt) {
-            if (spawn_hydra(s, h->x + rng_range(s, -12.0f, 12.0f),
-                            h->y + rng_range(s, -10.0f, 10.0f),
-                            h->plant_idx, clampf(h->plant_frac + rng_range(s, -0.18f, 0.18f), 0.35f, 0.85f),
+            int child_anchor = h->plant_idx;
+            float child_frac = clampf(h->plant_frac + (rng_f(s) < 0.5f ? -1.0f : 1.0f) * rng_range(s, 0.16f, 0.28f),
+                                      0.35f, 0.85f);
+            if ((child_anchor <= -2 || h->y < (float)s->waterline_y + 36.0f) && rng_f(s) < 0.45f) {
+                for (int j = 0; j < MAX_DUCKWEED; j++) {
+                    const Duckweed *dw = &s->duckweed[j];
+                    if (dw->active && dw->root_len >= 5.0f && fabsf(dw->x - h->x) < 28.0f &&
+                        -(j + 2) != h->plant_idx) {
+                        child_anchor = -(j + 2);
+                        break;
+                    }
+                }
+            } else if (child_anchor >= 0 && rng_f(s) < 0.35f) {
+                /* Budding stem polyps can colonize an adjacent tall stem instead of crowding one stalk */
+                for (int p = 0; p < MAX_PLANTS; p++) {
+                    if (p != child_anchor && s->plants[p].active && s->plants[p].height > 20.0f &&
+                        fabsf(s->plants[p].x - h->x) < 28.0f) {
+                        child_anchor = p;
+                        child_frac = rng_range(s, 0.38f, 0.82f);
+                        break;
+                    }
+                }
+            }
+            if (spawn_hydra(s, h->x + rng_range(s, -16.0f, 16.0f),
+                            h->y + rng_range(s, -14.0f, 14.0f),
+                            child_anchor, child_frac,
                             0.52f, 0.0f) >= 0) {
                 h->energy -= 0.40f;
             }
@@ -2121,16 +3217,16 @@ static void step_propagules(Sim *s, float dt) {
                          : ((pr->kind == PROP_RHIZOME_STEM) ? PLANT_STEM
                          : ((pr->kind == PROP_RHIZOME_CRYPT) ? PLANT_CRYPT : PLANT_MOSS));
             bool is_under = plant_is_understory(pk);
-            float min_l = (pk == PLANT_STEM) ? 0.30f
-                        : ((pk == PLANT_VAL) ? 0.23f
-                        : ((pk == PLANT_CRYPT) ? 0.08f : 0.06f));
-            float germ_rate = (pk == PLANT_STEM) ? 0.0055f : 0.0030f;
+            float min_l = (pk == PLANT_STEM) ? 0.22f
+                        : ((pk == PLANT_VAL) ? 0.18f
+                        : ((pk == PLANT_CRYPT) ? 0.07f : 0.05f));
+            float germ_rate = (pk == PLANT_STEM) ? 0.0060f : 0.0030f;
             bool has_n = (pk == PLANT_MOSS)
                 ? ((c_wat->nitrate + c_wat->ammonia) > 0.05f)
                 : (c_sub->nitrate > 0.12f);
 
             if (c_wat->light > min_l && has_n && rng_f(s) < germ_rate * dt) {
-                float min_sep = is_under ? 14.0f : 11.0f;
+                float min_sep = is_under ? 13.0f : 9.5f;
                 bool crowded = false;
                 for (int j = 0; j < MAX_PLANTS; j++) {
                     if (s->plants[j].active &&
@@ -2156,10 +3252,10 @@ static void step_propagules(Sim *s, float dt) {
             Cell *c_s2 = &s->grid[grid_idx(s, gx, gy_surf2)];
             float eff_n = 1.75f * (0.5f * (c_s1->ammonia + c_s2->ammonia))
                         + 0.95f * (0.5f * (c_s1->nitrate + c_s2->nitrate));
-            if (s->ambient_light > 0.34f && eff_n > 0.10f && rng_f(s) < 0.0025f * dt) {
+            if (s->ambient_light > 0.34f && eff_n > 0.10f && rng_f(s) < 0.0055f * dt) {
                 bool blocked = false;
                 for (int j = 0; j < MAX_DUCKWEED; j++) {
-                    if (s->duckweed[j].active && fabsf(s->duckweed[j].x - pr->x) < 7.5f) {
+                    if (s->duckweed[j].active && fabsf(s->duckweed[j].x - pr->x) < 6.0f) {
                         blocked = true;
                         break;
                     }
@@ -2206,7 +3302,31 @@ static void step_propagules(Sim *s, float dt) {
                     float hx = (pidx >= 0) ? s->plants[pidx].x : pr->x;
                     float hy = (pidx >= 0) ? (sim_substrate_y_at(s, hx) - s->plants[pidx].height * 0.55f)
                                            : (sy - rng_range(s, 14.0f, 36.0f));
-                    if (spawn_hydra(s, hx, hy, pidx, 0.55f, 0.60f, 0.0f) >= 0) {
+                    /* Hydra also happily anchor onto overhead duckweed roots or submerged driftwood */
+                    if (pidx < 0 || rng_f(s) < 0.26f) {
+                        for (int j = 0; j < MAX_DUCKWEED; j++) {
+                            const Duckweed *dw = &s->duckweed[j];
+                            if (dw->active && dw->root_len >= 5.5f && fabsf(dw->x - pr->x) < 34.0f) {
+                                pidx = -(j + 2);
+                                hx = dw->x;
+                                hy = (float)s->waterline_y + dw->root_len * 0.65f;
+                                break;
+                            }
+                        }
+                    }
+                    if (pidx == -1 && s->num_wood > 0) {
+                        for (int w = 0; w < s->num_wood && w < MAX_WOOD_SEGS; w++) {
+                            float wx, wy;
+                            bezier_pt(&s->wood[w], rng_range(s, 0.25f, 0.85f), &wx, &wy);
+                            if (fabsf(wx - pr->x) < 38.0f && wy > (float)s->waterline_y + 12.0f) {
+                                hx = wx;
+                                hy = wy - s->wood[w].r0 * 0.5f;
+                                break;
+                            }
+                        }
+                    }
+                    int hi = spawn_hydra(s, hx, hy, pidx, rng_range(s, 0.38f, 0.82f), 0.60f, 0.0f);
+                    if (hi >= 0) {
                         pr->active = false;
                     }
                 }
@@ -2308,6 +3428,7 @@ static void update_stats(Sim *s) {
     for (int i = 0; i < MAX_SNAILS; i++)     if (s->snails[i].active) st.snails++;
     for (int i = 0; i < MAX_EGGS; i++)       if (s->eggs[i].active) st.eggs++;
     for (int i = 0; i < MAX_SHRIMP; i++)     if (s->shrimp[i].active) st.shrimp++;
+    for (int i = 0; i < MAX_CLAMS; i++)      if (s->clams[i].active) st.clams++;
     for (int i = 0; i < MAX_MICROFAUNA; i++) if (s->microfauna[i].active) st.microfauna++;
     for (int i = 0; i < MAX_HYDRA; i++)      if (s->hydra[i].active) st.hydra++;
     for (int i = 0; i < MAX_BUBBLES; i++)    if (s->bubbles[i].active) st.bubbles++;
@@ -2345,6 +3466,7 @@ void sim_step_coarse(Sim *s, float dt, float ambient_light, float season_temp, f
         step_worms(s, bio_step);
         step_snails(s, bio_step);
         step_shrimp(s, bio_step);
+        step_clams(s, bio_step);
         step_microfauna(s, bio_step);
         step_hydra(s, bio_step);
         step_propagules(s, bio_step);
@@ -2395,6 +3517,12 @@ int sim_restock(Sim *s, const char *guild) {
             float x = rng_range(s, 20.0f, (float)s->width - 20.0f);
             float y = sim_substrate_y_at(s, x) - rng_range(s, 8.0f, 26.0f);
             if (spawn_shrimp(s, x, y, 0.86f, 0.78f, 0.0f) >= 0) added++;
+        }
+    }
+    if (all || strcmp(guild, "clams") == 0) {
+        for (int i = 0; i < 4; i++) {
+            float x = rng_range(s, 20.0f, (float)s->width - 20.0f);
+            if (spawn_clam(s, x, rng_range(s, 0.75f, 1.0f), 0.78f, 0.0f) >= 0) added++;
         }
     }
     if (all || strcmp(guild, "micro") == 0) {

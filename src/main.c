@@ -51,7 +51,7 @@ static void print_usage(const char *prog) {
         "      --no-save            Disable state loading & saving\n"
         "      --state PATH         Use a specific state file (implies --persist)\n"
         "      --reset              Ignore any saved state and start a fresh tank\n"
-        "      --restock GUILD      Manually add a small founder cohort (plants|duckweed|worms|snails|shrimp|micro|hydra|all)\n"
+        "      --restock GUILD      Manually add a small founder cohort (plants|duckweed|worms|snails|shrimp|clams|micro|hydra|all)\n"
         "      --no-catchup         Do not fast-forward offline/suspended elapsed time\n"
         "      --max-catchup HOURS  Cap offline/suspend catch-up duration (default: 24.0)\n"
         "      --autosave SEC       Autosave interval in seconds (default: 300)\n"
@@ -79,7 +79,7 @@ static int run_headless(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightControl
     printf("deskarium headless sim: duration=%.0fs seed=%llu lat=%.1f blend=%.2f (%s)\n",
            total, (unsigned long long)cfg->seed, lc->latitude_deg, lc->solar_blend,
            bs->override_enabled ? "manual" : (bs->has_sensor ? bs->device_name : "default"));
-    printf("   time(s) |    date    | cld |  sun | light |   O2 |  NH3 |  NO3 | detr | alga | biof | plt  dw wrm snl egg shr mic hyd prp\n");
+    printf("   time(s) |    date    | cld |  sun | light |   O2 |  NH3 |  NO3 | detr | alga | biof | plt  dw wrm snl egg shr clm mic hyd prp\n");
 
     while (elapsed <= total + 1e-6) {
         if (elapsed >= next_report - 1e-6) {
@@ -87,13 +87,13 @@ static int run_headless(Sim *sim, BrightnessSensor *bs, SysEnv *se, LightControl
             const LightState *ls = &lc->state;
             int hh = (int)floorf(ls->hour_of_day);
             int mm = (int)floorf((ls->hour_of_day - (float)hh) * 60.0f);
-            printf("%10.0f | %s %02d %02d:%02d | %3.0f%%| %4.2f | %5.2f | %4.2f | %4.2f | %4.2f | %4.2f | %4.2f | %4.2f | %3d %3d %3d %3d %3d %3d %3d %3d %3d\n",
+            printf("%10.0f | %s %02d %02d:%02d | %3.0f%%| %4.2f | %5.2f | %4.2f | %4.2f | %4.2f | %4.2f | %4.2f | %4.2f | %3d %3d %3d %3d %3d %3d %3d %3d %3d %3d\n",
                    elapsed, light_month_abbrev(ls->month), ls->day_of_month, hh, mm,
                    sim->weather_cloud * 100.0f, ls->solar_irradiance, sim->ambient_light,
                    st->avg_o2, st->avg_ammonia, st->avg_nitrate, st->avg_detritus,
                    st->avg_water_algae, st->avg_biofilm,
                    st->plants, st->duckweed, st->worms, st->snails,
-                   st->eggs, st->shrimp, st->microfauna, st->hydra, st->propagules);
+                   st->eggs, st->shrimp, st->clams, st->microfauna, st->hydra, st->propagules);
             next_report += report_interval;
         }
         if (elapsed >= total) break;

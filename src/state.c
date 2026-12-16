@@ -125,6 +125,26 @@ bool state_save(const char *path, const Sim *sim, int64_t saved_unix_time) {
                 (double)pb->x, (double)pb->y, (double)pb->rx, (double)pb->ry, (unsigned)pb->shade);
     }
 
+    fprintf(f, "\n[hardscape]\n");
+    fprintf(f, "tannin %.4f\n", (double)sim->tannin_level);
+    fprintf(f, "# rock x base_y rx ry tilt biofilm shade seed\n");
+    for (int i = 0; i < sim->num_rocks && i < MAX_ROCKS; i++) {
+        const Rock *rk = &sim->rocks[i];
+        if (!rk->active) continue;
+        fprintf(f, "rock %.2f %.2f %.2f %.2f %.3f %.4f %u %u\n",
+                (double)rk->x, (double)rk->base_y, (double)rk->rx, (double)rk->ry,
+                (double)rk->tilt, (double)rk->biofilm, (unsigned)rk->shade, (unsigned)rk->seed);
+    }
+    fprintf(f, "# wood x0 y0 cx cy x1 y1 r0 r1 biofilm shade\n");
+    for (int i = 0; i < sim->num_wood && i < MAX_WOOD_SEGS; i++) {
+        const WoodSeg *w = &sim->wood[i];
+        if (!w->active) continue;
+        fprintf(f, "wood %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.4f %u\n",
+                (double)w->x0, (double)w->y0, (double)w->cx, (double)w->cy,
+                (double)w->x1, (double)w->y1, (double)w->r0, (double)w->r1,
+                (double)w->biofilm, (unsigned)w->shade);
+    }
+
     write_grid_field(f, sim, "grid_o2", 0);
     write_grid_field(f, sim, "grid_ammonia", 1);
     write_grid_field(f, sim, "grid_nitrate", 2);
@@ -205,6 +225,17 @@ bool state_save(const char *path, const Sim *sim, int64_t saved_unix_time) {
                 (double)sh->berried_timer, sh->hiding ? 1 : 0);
     }
 
+    fprintf(f, "# clam x y energy size age max_age siphon brood_timer move_timer phase closed tint\n");
+    for (int i = 0; i < MAX_CLAMS; i++) {
+        const Clam *cl = &sim->clams[i];
+        if (!cl->active) continue;
+        fprintf(f, "clam %.2f %.2f %.4f %.3f %.1f %.1f %.3f %.1f %.1f %.3f %d %u\n",
+                (double)cl->x, (double)cl->y, (double)cl->energy, (double)cl->size,
+                (double)cl->age, (double)cl->max_age, (double)cl->siphon,
+                (double)cl->brood_timer, (double)cl->move_timer, (double)cl->phase,
+                cl->closed ? 1 : 0, (unsigned)cl->tint);
+    }
+
     fprintf(f, "# micro kind x y vx vy energy hop_timer age max_age\n");
     for (int i = 0; i < MAX_MICROFAUNA; i++) {
         const Microfauna *m = &sim->microfauna[i];
@@ -280,6 +311,7 @@ typedef enum {
     SEC_GRID_DETR,
     SEC_GRID_ALGA,
     SEC_BIOFILM,
+    SEC_HARDSCAPE,
     SEC_ORGANISMS
 } ParseSection;
 
@@ -294,12 +326,18 @@ static void init_empty_sized(Sim *tmp, int w, int h, int wl) {
         tmp->waterline_y = wl;
     }
     tmp->num_pebbles = 0;
+    tmp->num_rocks = 0;
+    tmp->num_wood = 0;
+    tmp->tannin_level = 0.0f;
+    memset(tmp->rocks, 0, sizeof(tmp->rocks));
+    memset(tmp->wood, 0, sizeof(tmp->wood));
     memset(tmp->plants, 0, sizeof(tmp->plants));
     memset(tmp->duckweed, 0, sizeof(tmp->duckweed));
     memset(tmp->worms, 0, sizeof(tmp->worms));
     memset(tmp->snails, 0, sizeof(tmp->snails));
     memset(tmp->eggs, 0, sizeof(tmp->eggs));
     memset(tmp->shrimp, 0, sizeof(tmp->shrimp));
+    memset(tmp->clams, 0, sizeof(tmp->clams));
     memset(tmp->microfauna, 0, sizeof(tmp->microfauna));
     memset(tmp->hydra, 0, sizeof(tmp->hydra));
     memset(tmp->bubbles, 0, sizeof(tmp->bubbles));
@@ -332,9 +370,10 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
     float w_cloud = 0.15f, w_target = 0.15f, w_timer = 1200.0f, s_timer = 180.0f;
 
     ParseSection sec = SEC_HEADER;
-    int n_pebble = 0, n_dw = 0, n_worm = 0, n_snail = 0, n_egg = 0;
-    int n_shrimp = 0, n_micro = 0, n_hydra = 0, n_bubble = 0, n_mote = 0, n_prop = 0;
+    int n_pebble = 0, n_rock = 0, n_wood = 0, n_dw = 0, n_worm = 0, n_snail = 0, n_egg = 0;
+    int n_shrimp = 0, n_clam = 0, n_micro = 0, n_hydra = 0, n_bubble = 0, n_mote = 0, n_prop = 0;
     int sub_cols_loaded = 0;
+    bool hardscape_seen = false;
 
     char line[8192];
     while (fgets(line, sizeof(line), f)) {
@@ -356,6 +395,7 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
             }
             if (strncmp(p, "[substrate]", 11) == 0) sec = SEC_SUBSTRATE;
             else if (strncmp(p, "[pebbles]", 9) == 0) sec = SEC_PEBBLES;
+            else if (strncmp(p, "[hardscape]", 11) == 0) { sec = SEC_HARDSCAPE; hardscape_seen = true; }
             else if (strncmp(p, "[grid_o2]", 9) == 0) sec = SEC_GRID_O2;
             else if (strncmp(p, "[grid_nutrients]", 16) == 0) sec = SEC_GRID_NUTR_V1;
             else if (strncmp(p, "[grid_ammonia]", 14) == 0) sec = SEC_GRID_NH3;
@@ -425,6 +465,33 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
                 if (sscanf(p + 7, "%f %f %f %f %u", &pb->x, &pb->y, &pb->rx, &pb->ry, &sh) == 5) {
                     pb->shade = (uint8_t)sh;
                     n_pebble++;
+                }
+            }
+        } else if (sec == SEC_HARDSCAPE) {
+            float tv = 0.0f;
+            if (sscanf(p, "tannin %f", &tv) == 1) {
+                tmp->tannin_level = (tv < 0.0f) ? 0.0f : (tv > 0.35f ? 0.35f : tv);
+            } else if (strncmp(p, "rock ", 5) == 0 && n_rock < MAX_ROCKS) {
+                Rock *rk = &tmp->rocks[n_rock];
+                unsigned sh = 0, sd = 0;
+                if (sscanf(p + 5, "%f %f %f %f %f %f %u %u",
+                           &rk->x, &rk->base_y, &rk->rx, &rk->ry,
+                           &rk->tilt, &rk->biofilm, &sh, &sd) == 8) {
+                    rk->active = true;
+                    rk->shade = (uint8_t)sh;
+                    rk->seed = (uint8_t)sd;
+                    n_rock++;
+                }
+            } else if (strncmp(p, "wood ", 5) == 0 && n_wood < MAX_WOOD_SEGS) {
+                WoodSeg *w = &tmp->wood[n_wood];
+                unsigned sh = 0;
+                if (sscanf(p + 5, "%f %f %f %f %f %f %f %f %f %u",
+                           &w->x0, &w->y0, &w->cx, &w->cy,
+                           &w->x1, &w->y1, &w->r0, &w->r1,
+                           &w->biofilm, &sh) == 10) {
+                    w->active = true;
+                    w->shade = (uint8_t)sh;
+                    n_wood++;
                 }
             }
         } else if ((sec == SEC_GRID_O2 || sec == SEC_GRID_NUTR_V1 ||
@@ -547,6 +614,24 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
                     sh->tint = (uint8_t)tint;
                     n_shrimp++;
                 }
+            } else if (strncmp(p, "clam ", 5) == 0 && n_clam < MAX_CLAMS) {
+                Clam *cl = &tmp->clams[n_clam];
+                int cls = 0;
+                unsigned tint = 0;
+                cl->siphon = 0.7f;
+                cl->brood_timer = 0.0f;
+                cl->move_timer = 60.0f;
+                cl->phase = 0.0f;
+                if (sscanf(p + 5, "%f %f %f %f %f %f %f %f %f %f %d %u",
+                           &cl->x, &cl->y, &cl->energy, &cl->size,
+                           &cl->age, &cl->max_age, &cl->siphon,
+                           &cl->brood_timer, &cl->move_timer, &cl->phase,
+                           &cls, &tint) >= 6) {
+                    cl->active = true;
+                    cl->closed = (cls != 0);
+                    cl->tint = (uint8_t)tint;
+                    n_clam++;
+                }
             } else if (strncmp(p, "micro ", 6) == 0 && n_micro < MAX_MICROFAUNA) {
                 Microfauna *m = &tmp->microfauna[n_micro];
                 int k = 0;
@@ -613,6 +698,29 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
     }
 
     tmp->num_pebbles = n_pebble;
+    tmp->num_rocks = n_rock;
+    tmp->num_wood = n_wood;
+
+    /* Upgrade legacy v1..v3 saves seamlessly with procedural hardscape (shifting overlapped rooted plants aside) */
+    if (!hardscape_seen && version < 4) {
+        sim_generate_hardscape(tmp);
+        for (int i = 0; i < MAX_PLANTS; i++) {
+            Plant *pl = &tmp->plants[i];
+            if (!pl->active || pl->kind == PLANT_MOSS) continue;
+            if (sim_rock_blocks_root(tmp, pl->x)) {
+                for (int r = 0; r < tmp->num_rocks && r < MAX_ROCKS; r++) {
+                    const Rock *rk = &tmp->rocks[r];
+                    if (rk->active && fabsf(pl->x - rk->x) < rk->rx * 0.86f) {
+                        float dir = (pl->x >= rk->x) ? 1.0f : -1.0f;
+                        pl->x = rk->x + dir * (rk->rx + 3.0f);
+                        if (pl->x < 10.0f) pl->x = 10.0f;
+                        if (pl->x > (float)tmp->width - 10.0f) pl->x = (float)tmp->width - 10.0f;
+                        break;
+                    }
+                }
+            }
+        }
+    }
 
     /* Upgrade legacy v1/v2 saves with a modest natural pond-mud seed bank */
     if (version < 3 && n_prop == 0) {
@@ -642,6 +750,11 @@ bool state_load(const char *path, Sim *sim, int64_t *saved_unix_time_out) {
                 pr->rising = false;
             }
         }
+    }
+
+    /* Upgrade legacy v1..v4 saves seamlessly with a founder cohort of fingernail clams */
+    if (version < 5 && n_clam == 0) {
+        sim_restock(tmp, "clams");
     }
 
     if (n_mote == 0) {
