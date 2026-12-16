@@ -3483,9 +3483,11 @@ void sim_step(Sim *s, float dt, float ambient_light, float season_temp) {
 int sim_restock(Sim *s, const char *guild) {
     if (!s || !s->grid || !guild) return 0;
     bool all = (strcmp(guild, "all") == 0);
+    bool matched = all;
     int added = 0;
 
     if (all || strcmp(guild, "plants") == 0) {
+        matched = true;
         const PlantKind kinds[4] = { PLANT_VAL, PLANT_STEM, PLANT_CRYPT, PLANT_MOSS };
         for (int i = 0; i < 6; i++) {
             PlantKind pk = kinds[i & 3];
@@ -3495,17 +3497,20 @@ int sim_restock(Sim *s, const char *guild) {
         }
     }
     if (all || strcmp(guild, "duckweed") == 0) {
+        matched = true;
         for (int i = 0; i < 6; i++) {
             float x = rng_range(s, 18.0f, (float)s->width - 18.0f);
             if (spawn_duckweed(s, x, rng_range(s, 1.5f, 2.2f), 0.72f, 0.0f) >= 0) added++;
         }
     }
     if (all || strcmp(guild, "worms") == 0) {
+        matched = true;
         for (int i = 0; i < 6; i++) {
             if (spawn_worm(s, rng_range(s, 16.0f, (float)s->width - 16.0f), 0.72f, 0.0f) >= 0) added++;
         }
     }
     if (all || strcmp(guild, "snails") == 0) {
+        matched = true;
         for (int i = 0; i < 4; i++) {
             float x = rng_range(s, 18.0f, (float)s->width - 18.0f);
             float y = rng_range(s, (float)s->waterline_y + 12.0f, sim_substrate_y_at(s, x) - 8.0f);
@@ -3513,6 +3518,7 @@ int sim_restock(Sim *s, const char *guild) {
         }
     }
     if (all || strcmp(guild, "shrimp") == 0) {
+        matched = true;
         for (int i = 0; i < 5; i++) {
             float x = rng_range(s, 20.0f, (float)s->width - 20.0f);
             float y = sim_substrate_y_at(s, x) - rng_range(s, 8.0f, 26.0f);
@@ -3520,12 +3526,14 @@ int sim_restock(Sim *s, const char *guild) {
         }
     }
     if (all || strcmp(guild, "clams") == 0) {
+        matched = true;
         for (int i = 0; i < 4; i++) {
             float x = rng_range(s, 20.0f, (float)s->width - 20.0f);
             if (spawn_clam(s, x, rng_range(s, 0.75f, 1.0f), 0.78f, 0.0f) >= 0) added++;
         }
     }
     if (all || strcmp(guild, "micro") == 0) {
+        matched = true;
         for (int i = 0; i < 12; i++) {
             float x = rng_range(s, 12.0f, (float)s->width - 12.0f);
             float y = rng_range(s, (float)s->waterline_y + 10.0f, sim_substrate_y_at(s, x) - 8.0f);
@@ -3533,12 +3541,14 @@ int sim_restock(Sim *s, const char *guild) {
         }
     }
     if (all || strcmp(guild, "hydra") == 0) {
+        matched = true;
         for (int i = 0; i < 3; i++) {
             float x = rng_range(s, 20.0f, (float)s->width - 20.0f);
             float y = sim_substrate_y_at(s, x) - rng_range(s, 20.0f, 50.0f);
             if (spawn_hydra(s, x, y, -1, 0.5f, 0.75f, 0.0f) >= 0) added++;
         }
     }
+    if (!matched) return -1;
     update_stats(s);
     return added;
 }

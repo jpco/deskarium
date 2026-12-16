@@ -318,7 +318,7 @@ int main(int argc, char **argv) {
         int added = sim_restock(sim, cfg.restock_guild);
         if (added < 0) {
             fprintf(stderr, "deskarium: unknown --restock guild '%s' "
-                    "(use plants|duckweed|worms|snails|shrimp|micro|hydra|all)\n",
+                    "(use plants|duckweed|worms|snails|shrimp|clams|micro|hydra|all)\n",
                     cfg.restock_guild);
             sim_destroy(sim);
             free(sim);

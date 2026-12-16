@@ -10,6 +10,8 @@ CFLAGS  += -Isrc -Ibuild/proto
 LDFLAGS += $(shell $(PKG_CONFIG) --libs sdl3 wayland-client) -lm
 
 TARGET   := deskarium
+PREFIX   ?= /usr/local
+MANDIR   ?= $(PREFIX)/share/man
 PROTO_DIR := build/proto
 OBJ_DIR   := build/obj
 
@@ -39,7 +41,7 @@ OBJS := $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(SRCS)) \
         $(patsubst $(PROTO_DIR)/%.c,$(OBJ_DIR)/%.o,$(PROTO_SRCS))
 DEPS := $(OBJS:.o=.d)
 
-.PHONY: all clean run wallpaper test
+.PHONY: all clean install uninstall run wallpaper test
 
 all: $(TARGET)
 
@@ -75,6 +77,13 @@ wallpaper: $(TARGET)
 
 test: $(TARGET)
 	./$(TARGET) --headless-sim 86400 --seed 42
+
+install: $(TARGET) docs/$(TARGET).1
+	install -Dm755 $(TARGET) $(DESTDIR)$(PREFIX)/bin/$(TARGET)
+	install -Dm644 docs/$(TARGET).1 $(DESTDIR)$(MANDIR)/man1/$(TARGET).1
+
+uninstall:
+	rm -f $(DESTDIR)$(PREFIX)/bin/$(TARGET) $(DESTDIR)$(MANDIR)/man1/$(TARGET).1
 
 clean:
 	rm -rf build $(TARGET)

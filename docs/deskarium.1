@@ -1,0 +1,308 @@
+.Dd December 16, 2026
+.Dt DESKARIUM 1
+.Os
+.Sh NAME
+.Nm deskarium
+.Nd living pixel-art freshwater ecosphere desktop background
+.Sh SYNOPSIS
+.Nm
+.Op Fl h
+.Op Fl w
+.Op Fl o Ar output
+.Op Fl \-fps Ar n
+.Op Fl \-pixel\-size Ar n
+.Op Fl \-width Ar w
+.Op Fl \-height Ar h
+.Op Fl \-speed Ar x
+.Op Fl \-light Ar val
+.Op Fl \-lat Ar deg
+.Op Fl \-solar\-blend Ar val
+.Op Fl \-day Ar doy
+.Op Fl \-hour Ar h
+.Op Fl \-bg Ar rrggbb
+.Op Fl \-water Ar rrggbb
+.Op Fl \-no\-sys\-sensors
+.Op Fl \-sim\-temp Ar c
+.Op Fl \-sim\-load Ar val
+.Op Fl \-sim\-battery
+.Op Fl \-hud
+.Op Fl \-seed Ar n
+.Op Fl \-persist | Fl \-no\-save
+.Op Fl \-state Ar path
+.Op Fl \-reset
+.Op Fl \-restock Ar guild
+.Op Fl \-no\-catchup
+.Op Fl \-max\-catchup Ar hours
+.Op Fl \-autosave Ar sec
+.Op Fl \-headless\-sim Ar sec
+.Op Fl \-snapshot Ar file.ppm
+.Sh DESCRIPTION
+.Nm
+simulates a closed, Walstad-inspired freshwater aquarium behind a pane of glass,
+rendered as crisp nearest-neighbor pixel art.
+Rooted and epiphytic aquatic flora, floating duckweed rafts, suspended
+microalgae, glass biofilm, detritus worms, fingernail clams, snails, dwarf
+shrimp, ostracods/copepods, and
+.Em Hydra
+polyps interact continuously over simulated light attenuation, dissolved oxygen,
+and a three-stage nitrogen cycle without artificial population caps or automatic
+respawners.
+.Pp
+.Nm
+supports three operating modes:
+.Bl -tag -width "Wallpaper"
+.It Windowed
+Default mode using SDL3.
+Provides interactive speed controls, virtual clock shifting, and an optional
+ecology HUD.
+Resizing the window adapts the virtual tank dimensions in place
+.Pq 120\(en640 \(mu 90\(en420 virtual pixels
+at a fixed pixel size with zero letterboxing.
+.It Wallpaper
+Enabled with
+.Fl w
+or
+.Fl \-wallpaper .
+Attaches to the background layer on Wayland compositors supporting
+.Dq wlr-layer-shell
+.Pq e.g. River, Sway, or Hyprland .
+State persistence is enabled by default in this mode.
+.It Headless
+Triggered by
+.Fl \-headless\-sim
+or
+.Fl \-snapshot .
+Advances the simulation without opening a display, printing periodic ecological
+telemetry and optionally writing a PPM image.
+.El
+.Pp
+By default, lighting blends the local astronomical solar arc and drifting cloud
+cover with laptop display backlight brightness.
+On Linux, live CPU temperature, CPU load, and AC/battery power state gently
+modulate thermal convection, surface ripples, metabolic pacing, and wallpaper
+frame rate
+.Pq 15 FPS on AC, 8 FPS on battery unless pinned with Fl \-fps .
+.Sh OPTIONS
+.Ss Display and Appearance
+.Bl -tag -width Ds
+.It Fl w , Fl \-wallpaper
+Run as a native Wayland background wallpaper instead of an SDL3 window.
+Enables state persistence by default.
+.It Fl o , Fl \-output Ar name
+Target a specific Wayland output
+.Pq e.g. Ql eDP-1
+in wallpaper mode.
+If omitted, renders on all active outputs.
+.It Fl \-fps Ar n
+Set the render frame rate.
+Defaults to 30 in windowed mode, or 15 on AC power and 8 on battery in
+wallpaper mode.
+.It Fl \-pixel\-size Ar n , Fl \-scale Ar n
+Set screen pixels per virtual tank pixel.
+Defaults to 4 in windowed mode and 6 in wallpaper mode.
+.It Fl \-width Ar w
+Initial virtual tank width in pixels
+.Pq default: 320; clamped to 120\(en640 .
+Automatically adapts to the live window or Wayland output size.
+.It Fl \-height Ar h
+Initial virtual tank height in pixels
+.Pq default: 180; clamped to 90\(en420 .
+Automatically adapts to the live window or Wayland output size.
+.It Fl \-bg Ar [#]rrggbb
+Override the backdrop/air hex color
+.Pq e.g. Ql 2e3440 .
+Automatically derives matching water colors unless
+.Fl \-water
+is also specified.
+.It Fl \-water Ar [#]rrggbb
+Override the daytime upper-water tint hex color and derive deep-water shading
+from it.
+.It Fl \-hud
+Show the pixel-art ecology statistics overlay on startup.
+.El
+.Ss Simulation and Lighting
+.Bl -tag -width Ds
+.It Fl \-speed Ar x
+Set the initial simulation speed multiplier
+.Pq default: 1.0 .
+.It Fl \-light Ar val
+Set a manual ambient light override in
+.Bq 0.0..1.0 ,
+bypassing both backlight polling and solar blending.
+.It Fl \-lat Ar deg
+Observer latitude in degrees for the diurnal and seasonal solar arc
+.Pq default: 45.0; clamped to \-66.0..66.0 .
+.It Fl \-solar\-blend Ar val
+Weight between pure screen brightness
+.Pq 0.0
+and full diurnal solar plus screen blending
+.Pq 1.0 ;
+default: 0.80.
+.It Fl \-day Ar doy
+Start the virtual clock on day of year
+.Bq 1..365
+.Pq e.g. 172 for June 21, 355 for December 21 .
+.It Fl \-hour Ar h
+Start the virtual clock at hour of day
+.Bq 0..24 .
+.It Fl \-seed Ar n
+Set the unsigned integer RNG seed for a new tank
+.Pq default: current Unix timestamp .
+.El
+.Ss Host Sensors
+Live host sensors are enabled automatically in windowed and wallpaper modes,
+and disabled in headless mode unless simulated with the override flags below.
+.Bl -tag -width Ds
+.It Fl \-no\-sys\-sensors
+Disable polling of Linux CPU temperature, CPU load, and AC/battery power state.
+.It Fl \-sim\-temp Ar c
+Simulate host CPU package temperature in degrees Celsius
+.Pq effective range: 35\(en85 .
+.It Fl \-sim\-load Ar val
+Simulate aggregate host CPU load in
+.Bq 0.0..1.0 ,
+driving waterline agitation and surface gas exchange.
+.It Fl \-sim\-battery
+Simulate unplugged battery power, dimming indoor lamp glow and dropping
+unpinned wallpaper rendering to 8 FPS.
+.El
+.Ss Persistence and Tank Care
+.Bl -tag -width Ds
+.It Fl \-persist
+Enable loading and atomic saving of tank state.
+Default: on in
+.Fl \-wallpaper
+mode, off in windowed and headless modes.
+.It Fl \-no\-save
+Disable state loading and saving, even in wallpaper mode.
+.It Fl \-state Ar path
+Load from and save to
+.Ar path
+instead of the default state file.
+Implies
+.Fl \-persist .
+.It Fl \-reset
+Ignore any existing saved state and initialize a fresh tank.
+.It Fl \-restock Ar guild
+Add a small founder cohort of
+.Ar guild
+to the tank, useful after a local extinction in a persistent ecosphere.
+Valid guilds:
+.Cm plants ,
+.Cm duckweed ,
+.Cm worms ,
+.Cm snails ,
+.Cm shrimp ,
+.Cm clams ,
+.Cm micro ,
+.Cm hydra ,
+or
+.Cm all .
+.It Fl \-no\-catchup
+Do not fast-forward elapsed offline or system-suspended intervals.
+.It Fl \-max\-catchup Ar hours
+Cap offline and suspend catch-up duration in hours
+.Pq default: 24.0 .
+.It Fl \-autosave Ar sec
+Periodic autosave interval in seconds
+.Pq default: 300; minimum: 10 .
+.El
+.Ss Headless and Diagnostics
+.Bl -tag -width Ds
+.It Fl \-headless\-sim Ar sec
+Run the simulation headlessly for
+.Ar sec
+simulated seconds and print a telemetry table to standard output.
+.It Fl \-snapshot Ar file.ppm
+Render a 3\(mu upscaled binary PPM
+.Pq P6
+snapshot of the tank after headless simulation
+.Pq or immediately after initialization
+and write it to
+.Ar file.ppm .
+.It Fl h , Fl \-help
+Display a short usage summary and exit.
+.El
+.Sh KEYBINDINGS
+The following interactive controls are available in windowed SDL3 mode:
+.Bl -tag -width "1 / 2 / 3 / 4"
+.It Ic H No / Ic Tab
+Toggle the ecology HUD overlay.
+.It Ic Space
+Pause or resume the simulation.
+.It Ic 1 No / Ic 2 No / Ic 3 No / Ic 4
+Set simulation speed to 1\(mu, 10\(mu, 60\(mu, or 300\(mu.
+.It Ic \&[ No / Ic \&]
+Decrease or increase manual light override by 0.10.
+.It Ic L
+Return to automatic solar and backlight blending.
+.It Ic \&, No / Ic \&.
+Shift the virtual clock by \-1 hour or +1 hour.
+.It Ic S
+Advance the virtual season by +30 days.
+.It Ic C
+Synchronize the virtual clock back to the live system clock.
+.It Ic \- No / Ic =
+Decrease or increase virtual pixel size
+.Pq 2\(en10 screen pixels per tank pixel .
+.It Ic B
+Toggle front-glass biofilm highlight
+.Pq debug view .
+.It Ic R
+Re-seed a fresh tank in place.
+.It Ic Q No / Ic Esc
+Quit cleanly
+.Pq saving state if Fl \-persist No is active .
+.El
+.Sh ENVIRONMENT
+.Bl -tag -width Ds
+.It Ev XDG_STATE_HOME
+Base directory for the default persistent state file
+.Pq Pa $XDG_STATE_HOME/deskarium/tank.state .
+.It Ev HOME
+Fallback base directory when
+.Ev XDG_STATE_HOME
+is unset
+.Pq Pa ~/.local/state/deskarium/tank.state .
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa $XDG_STATE_HOME/deskarium/tank.state
+Default human-readable state snapshot written atomically on autosave and clean
+exit
+.Pq including Dv SIGINT No and Dv SIGTERM No in wallpaper mode .
+.It Pa /sys/class/backlight/*/brightness
+Display backlight brightness polled for ambient room light coupling.
+.It Pa /sys/class/hwmon/ , /sys/class/thermal/
+CPU package temperature sensors polled for thermal inertia and convection.
+.It Pa /proc/stat
+Aggregate CPU utilization polled for waterline agitation.
+.It Pa /sys/class/power_supply/
+Mains AC and battery state polled for battery power-saving behavior.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+Launch an interactive window with the ecology HUD and a Nord-toned backdrop:
+.Pp
+.Dl deskarium --hud --bg 2e3440
+.Pp
+Run as a persistent Wayland wallpaper on output
+.Ql eDP-1
+at 45\(de latitude:
+.Pp
+.Dl deskarium --wallpaper --output eDP-1 --lat 45.0 --pixel-size 6
+.Pp
+Inspect your live wallpaper tank in a window, using the same saved state file:
+.Pp
+.Dl deskarium --hud --persist
+.Pp
+Reintroduce dwarf shrimp after a local extinction in a persistent tank:
+.Pp
+.Dl deskarium --wallpaper --restock shrimp
+.Pp
+Run a 4-hour headless simulation and save a pixel-art snapshot:
+.Pp
+.Dl deskarium --headless-sim 14400 --seed 42 --snapshot tank.ppm
+.Sh SEE ALSO
+.Xr proc 5
